@@ -178,3 +178,59 @@ describe('the calendar reply log', () => {
     expect(ACCOUNTS).toMatch(/attendeeEmail: ProtonSenderAlias\.forLog\(wantEmail\)/);
   });
 });
+
+describe('a recipient that is one of the account\'s own addresses', () => {
+  it('is compared up to the first "+" and without case, on every domain', () => {
+    const c = ProtonSenderAlias.canonical;
+    expect(c('Name+Tag@Example.ORG')).toBe('name@example.org');
+    // Only up to the FIRST "+", and the domain starts after the LAST "@".
+    expect(c('a+b+c@example.net')).toBe('a@example.net');
+    expect(c('"a@b.c"@example.com')).toBe('"a@b.c"@example.com');
+    expect(c('  Name@Example.com ')).toBe('name@example.com');
+  });
+
+  it('drops ".", "_" and "-" on Proton\'s own domains only, as Proton\'s servers do', () => {
+    const c = ProtonSenderAlias.canonical;
+    expect(c('First.Last+Tag@Proton.ME')).toBe('firstlast@proton.me');
+    expect(c('a_b-c.d@pm.me')).toBe('abcd@pm.me');
+    expect(c('a_b-c.d@protonmail.com')).toBe('abcd@protonmail.com');
+    expect(c('a_b-c.d@PROTONMAIL.CH')).toBe('abcd@protonmail.ch');
+    expect(c('"a@b.c"@proton.me')).toBe('"a@bc"@proton.me');
+    // On any other domain n.ame@ and name@ can be two people: kept.
+    expect(c('First.Last+Tag@Example.ORG')).toBe('first.last@example.org');
+    expect(c('a_b-c.d@example.net')).toBe('a_b-c.d@example.net');
+    // The domain itself, not one that ends like it or sits below it.
+    expect(c('a.b@notproton.me')).toBe('a.b@notproton.me');
+    expect(c('a.b@mail.proton.me')).toBe('a.b@mail.proton.me');
+  });
+
+  it('is the own address it reaches, a +alias or another spelling included', () => {
+    const own = [MAIN, SECOND, NO_RECEIVE];
+    expect(ProtonSenderAlias.ownAddressFor('NAME+shop@example.com', own)).toBe(MAIN);
+    expect(ProtonSenderAlias.ownAddressFor('name@EXAMPLE.com', own)).toBe(MAIN);
+    expect(ProtonSenderAlias.ownAddressFor('second+list@example.org', own)).toBe(SECOND);
+    const PROTON = address('proton', 'first.last@proton.me');
+    expect(ProtonSenderAlias.ownAddressFor('First_Last+x@Proton.me', [MAIN, PROTON])).toBe(PROTON);
+  });
+
+  it('on a custom domain, a spelling with dots added is someone else', () => {
+    // A colleague at the same domain: their mail stays theirs, looked up and
+    // encrypted to their own key.
+    expect(ProtonSenderAlias.ownAddressFor('n.a.m.e@example.com', [MAIN, SECOND])).toBeNull();
+    expect(ProtonSenderAlias.ownAddressFor('sec_ond@example.org', [MAIN, SECOND])).toBeNull();
+    // Two own addresses that differ only by a dot are two addresses.
+    const DOTTED = address('dotted', 'a.b@example.org');
+    const PLAIN = address('plain', 'ab@example.org');
+    expect(ProtonSenderAlias.ownAddressFor('AB+x@example.org', [DOTTED, PLAIN])).toBe(PLAIN);
+    expect(ProtonSenderAlias.ownAddressFor('a.b+x@example.org', [PLAIN, DOTTED])).toBe(DOTTED);
+  });
+
+  it('is not an address that does not receive mail, nor anyone else\'s', () => {
+    const own = [MAIN, SECOND, NO_RECEIVE];
+    expect(ProtonSenderAlias.ownAddressFor('quiet+tag@example.org', own)).toBeNull();
+    expect(ProtonSenderAlias.ownAddressFor('name@example.net', own)).toBeNull();
+    expect(ProtonSenderAlias.ownAddressFor('names@example.com', own)).toBeNull();
+    expect(ProtonSenderAlias.ownAddressFor('', own)).toBeNull();
+    expect(ProtonSenderAlias.ownAddressFor('name@example.com', undefined)).toBeNull();
+  });
+});

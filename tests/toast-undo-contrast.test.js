@@ -19,6 +19,11 @@
  * not, and with no focus, mouse focus or keyboard focus. Rules inside @media /
  * @supports blocks are tried without the blocks, with each one on its own and
  * with all of them. An accent may come back if it passes all of that.
+ *
+ * The upgrade toast (showUpgradePrompt) is judged the same way, with one
+ * addition: its surface is a gradient, so the test reads its colour stops
+ * and judges every point between them. White on its old light stop #936DFF
+ * was 3.58:1, and the button's label on its hover tint 4.48:1.
  */
 
 import { describe, it, expect } from 'vitest';
@@ -640,9 +645,10 @@ function toastChain(rules, theme, scheme, state, bodyClasses = []) {
  * that can reach the toast on its own (its enclosing blocks included), and
  * with all of them. Rules that cannot reach the toast are dropped first, so
  * a stylesheet whose conditional blocks style other things has one scenario.
+ * `nodes` builds the toast: showToast's unless told otherwise.
  */
-function scenarios(sheet) {
-  const kinds = BODY_SETS.flatMap((set) => Object.values(toastNodes('-', 'light', 'rest', set)));
+function scenarios(sheet, nodes = toastNodes) {
+  const kinds = BODY_SETS.flatMap((set) => Object.values(nodes('-', 'light', 'rest', set)));
   const reach = sheet.rules.filter((r) => r.selectors.some((s) => kinds.some((e) => subjectCouldBe(s, e))));
   const blocks = [...new Set(reach.flatMap((r) => r.conds))].sort((a, b) => a - b);
   const withOuter = (id) => { const out = new Set(); for (let c = id; c != null; c = sheet.conditions[c].parent) out.add(c); return out; };
@@ -832,10 +838,10 @@ function look(rules, theme, scheme, state, bodyClasses = [], scenario = '') {
 }
 
 /** Every problem for one theme and scheme, over every scenario, body class
- *  set and state. */
-function problemsIn(scens, theme, scheme) {
+ *  set and state, as `judge` sees them: look(), unless told otherwise. */
+function problemsIn(scens, theme, scheme, judge = look) {
   const problems = [];
-  for (const sc of scens) for (const set of BODY_SETS) for (const state of STATES) problems.push(...look(sc.rules, theme, scheme, state, set, sc.name).problems);
+  for (const sc of scens) for (const set of BODY_SETS) for (const state of STATES) problems.push(...judge(sc.rules, theme, scheme, state, set, sc.name).problems);
   return problems;
 }
 
@@ -867,6 +873,159 @@ function report(problems) {
   return problems.length + ' problem(s), the first ' + Math.min(12, problems.length) + ':\n' + problems.slice(0, 12).join('\n');
 }
 
+// ---------------------------------------------------------------------------
+// The upgrade toast: the same page, a gradient surface
+// ---------------------------------------------------------------------------
+
+/** The elements showUpgradePrompt builds, appended to body:
+ *  div#upgrade-toast.upgrade-toast > span + button.upgrade-toast-btn, with
+ *  the page in `state` as for toastNodes(), hover being the pointer on the
+ *  button. */
+function upgradeNodes(theme, scheme, state, bodyClasses = []) {
+  const n = toastNodes(theme, scheme, state, bodyClasses);
+  n.toast.classes = ['upgrade-toast'];
+  n.toast.attrs = { id: 'upgrade-toast' };
+  n.undo.classes = ['upgrade-toast-btn'];
+  return { html: n.html, body: n.body, toast: n.toast, span: n.span, button: n.undo };
+}
+
+function upgradeChain(rules, theme, scheme, state, bodyClasses = []) {
+  const n = upgradeNodes(theme, scheme, state, bodyClasses);
+  const html = compute(rules, n.html, null);
+  const body = compute(rules, n.body, html);
+  const toast = compute(rules, n.toast, body);
+  return { html, body, toast, span: compute(rules, n.span, toast), button: compute(rules, n.button, toast) };
+}
+
+/** The colours a background-image paints, in order: null for none, else the
+ *  stops of its one linear gradient. Positions and hints move where the
+ *  colours fall, not which colours they are, so they are left out. Between
+ *  hex, rgb(), hsl() and named colours, with no colour space named, a
+ *  gradient blends in sRGB, as modelled here; anything else stops the test. */
+function gradientStops(image, current) {
+  const v = image.trim();
+  if (v.toLowerCase() === 'none') return null;
+  const m = /^(?:repeating-)?linear-gradient\(([\s\S]*)\)$/i.exec(v);
+  if (!m || splitTop(v, ',').length !== 1) throw new Error('background-image: ' + v + ' is not one linear gradient; teach gradientStops');
+  const args = splitTop(m[1], ',').map((a) => a.trim());
+  if (/^(to\s|in\s|[-+]?(\d*\.)?\d+(deg|grad|rad|turn)\b)/i.test(args[0])) {
+    const space = /\bin\s+([\w-]+)/i.exec(args.shift());
+    if (space && space[1].toLowerCase() !== 'srgb') throw new Error('a gradient blended in ' + space[1] + ': only sRGB is modelled; teach gradientStops');
+  }
+  const stops = [];
+  for (const a of args) {
+    const colours = tokens(a).filter((t) => !isLength(t));
+    if (colours.length > 1) throw new Error('cannot read gradient stop "' + a + '"');
+    if (colours.length) stops.push(parseColor(colours[0], current));
+  }
+  if (stops.length < 2) throw new Error('cannot read gradient ' + v);
+  return stops;
+}
+
+const GRADIENT_STEPS = 32;
+
+/** Every colour the surface takes over opaque `under`: each stop painted
+ *  over it (gradients blend premultiplied, so painting first changes
+ *  nothing), then each segment walked in GRADIENT_STEPS steps, the stops
+ *  themselves exact. Text lighter than the whole surface is at its worst on
+ *  a stop, since luminance is convex along a segment; darker text can dip
+ *  between two stops that both pass. */
+function surfaceColours(stops, under) {
+  if (!stops) return [under];
+  const painted = stops.map((s) => over(s, under));
+  const out = [painted[0]];
+  for (let k = 1; k < painted.length; k++) for (let j = 1; j <= GRADIENT_STEPS; j++) out.push(blend(painted[k], painted[k - 1], j / GRADIENT_STEPS));
+  return out;
+}
+
+const UPGRADE_NAMES = { html: '<html>', body: '<body>', toast: 'the upgrade toast', span: 'its message', button: 'its button' };
+const UPGRADE_UNJUDGEABLE = [
+  ['background-image', 'none', ['span', 'button']],
+  ['filter', 'none', ['html', 'body', 'toast', 'span', 'button']],
+  ['mix-blend-mode', 'normal', ['html', 'body', 'toast', 'span', 'button']],
+  ['backdrop-filter', 'none', ['span', 'button']],
+  ['-webkit-backdrop-filter', 'none', ['span', 'button']],
+];
+
+/**
+ * look() for the upgrade toast: the message against every colour of the
+ * gradient, the button's label against the button wherever it sits, and a
+ * ring drawn around the button against every colour of the gradient. The
+ * toast is opaque; a see-through one would need the backdrops look() tries,
+ * so it is reported rather than guessed at.
+ */
+function lookUpgrade(rules, theme, scheme, state, bodyClasses = [], scenario = '') {
+  const c = upgradeChain(rules, theme, scheme, state, bodyClasses);
+  const problems = [];
+  const where = describeCase(theme, scheme, bodyClasses, state, scenario);
+  for (const [prop, plain, keys] of UPGRADE_UNJUDGEABLE) {
+    for (const k of keys) if (c[k].raw[prop] !== plain) problems.push(where + ': ' + UPGRADE_NAMES[k] + ' has ' + prop + ': ' + c[k].raw[prop] + ', which this test cannot judge');
+  }
+  const own = (k) => alpha(c[k].raw.opacity);
+  const stops = gradientStops(c.toast.raw['background-image'], c.toast.color);
+  const toastBg = c.toast['background-color'];
+  const opaque = toastBg.a === 1 || (!!stops && stops.every((s) => s.a === 1));
+  if (!opaque || own('html') * own('body') * own('toast') < 1) problems.push(where + ': the upgrade toast is see-through, which this test does not judge');
+  // The gradient is judged as filling the toast; anything that sizes, places,
+  // repeats or clips it could leave the text over the page instead.
+  for (const d of matchedDecls(rules, upgradeNodes(theme, scheme, state, bodyClasses).toast)) {
+    const v = substitute(d.value, (k) => (k in c.toast.custom ? c.toast.custom[k] : null)) || '';
+    const extra = d.prop === 'background' && splitTop(v, ',').flatMap(tokens).some((t) => !/^(url|image|[a-z-]*gradient|image-set|cross-fade)\(/i.test(t) && !isColor(t));
+    if (/^background-(size|position|position-x|position-y|repeat|clip|origin)$/.test(d.prop) || extra) problems.push(where + ': the upgrade toast has ' + d.prop + ': ' + v + ', and this test judges a gradient that fills the toast');
+  }
+  const popupBg = over(c.body['background-color'], over(c.html['background-color'], WHITE));
+  const ring = !['none', 'hidden', 'auto'].includes(c.button.raw['outline-style']) && widthPx(c.button.raw['outline-width']) !== 0;
+  const pairs = [
+    ['message text', 'text', 'spanBg', AA_TEXT, true],
+    ['button label', 'label', 'buttonBg', AA_TEXT, true],
+    // Wherever an outline is drawn; the browser's own auto ring is left out.
+    ['button focus ring', 'ring', 'bg', AA_NON_TEXT, ring],
+  ];
+  const worst = {};
+  for (const bg of surfaceColours(stops, over(toastBg, popupBg))) {
+    const spanBg = over(c.span['background-color'], bg);
+    const buttonBg = over(c.button['background-color'], bg);
+    const inSpan = (x) => blend(x, bg, own('span'));
+    const inButton = (x) => blend(x, bg, own('button'));
+    const v = {
+      bg,
+      spanBg: inSpan(spanBg),
+      buttonBg: inButton(buttonBg),
+      text: inSpan(over(c.span.color, spanBg)),
+      label: inButton(over(c.button.color, buttonBg)),
+      ring: inButton(over(c.button['outline-color'], bg)),
+    };
+    for (const [label, fg, against, , applies] of pairs) {
+      if (!applies) continue;
+      const r = contrast(v[fg], v[against]);
+      if (!worst[label] || r < worst[label].r) worst[label] = { r, fg: v[fg], bg: v[against] };
+    }
+  }
+  for (const [label, , , min, applies] of pairs) {
+    const w = worst[label];
+    if (applies && w.r < min) problems.push(where + ': ' + label + ' ' + hex(w.fg) + ' on ' + hex(w.bg) + ' is ' + w.r.toFixed(2) + ':1, needs ' + min + ':1');
+  }
+  return { c, problems };
+}
+
+/** Keyboard focus on the upgrade button has to draw a ring this test can
+ *  judge. The browser's own auto ring takes its colour from the browser and
+ *  the system, and nothing makes that colour stand out from the purple. */
+function upgradeRingProblems(scens, theme, scheme) {
+  const problems = [];
+  for (const sc of scens) {
+    for (const set of BODY_SETS) {
+      for (const state of STATES.filter((s) => s.split('+').includes('focus-visible'))) {
+        const b = upgradeChain(sc.rules, theme, scheme, state, set).button;
+        if (['none', 'hidden', 'auto'].includes(b.raw['outline-style']) || !(widthPx(b.raw['outline-width']) > 0)) {
+          problems.push(describeCase(theme, scheme, set, state, sc.name) + ': no ring of its own on :focus-visible (outline-style ' + b.raw['outline-style'] + ')');
+        }
+      }
+    }
+  }
+  return problems;
+}
+
 const STYLESHEETS = linkedStylesheets();
 const SHEET = loadSheet(STYLESHEETS.map((href) => read('popup', ...href.split('/'))));
 const SCENARIOS = scenarios(SHEET);
@@ -874,6 +1033,7 @@ const RULES = SCENARIOS[0].rules;
 const THEMES = optionValues('theme-select');
 const SCHEMES = ['light', 'dark'];
 const CASES = THEMES.flatMap((t) => SCHEMES.map((s) => [t + ' ' + s, t, s]));
+const UPGRADE_SCENARIOS = scenarios(SHEET, upgradeNodes);
 
 // ---------------------------------------------------------------------------
 
@@ -1015,5 +1175,103 @@ describe('the toast Undo action, in every theme and colour scheme', () => {
     // a control (WCAG 1.4.1); hover and keyboard focus each need a visible cue.
     const problems = CASES.flatMap(([, theme, scheme]) => cueProblems(SCENARIOS, theme, scheme));
     expect(report(problems)).toBe('');
+  });
+});
+
+describe('how the upgrade toast is judged', () => {
+  // A readable upgrade toast for the cases below to break.
+  const BASE_UP = '.upgrade-toast { background: linear-gradient(135deg, #000000, #333333); color: #FFFFFF; } .upgrade-toast-btn { background: #FFFFFF; color: #000000; } .upgrade-toast-btn:hover { background: #EEEEEE; } .upgrade-toast-btn:focus-visible { outline: 2px solid #FFFFFF; } ';
+  const scensUp = (css) => scenarios(loadSheet([BASE_UP + css]), upgradeNodes);
+  const judgeUp = (css) => problemsIn(scensUp(css), 'x', 'light', lookUpgrade).join('\n');
+
+  it('starts from a readable fixture, so the cases below fail for their own reason', () => {
+    expect(judgeUp('')).toBe('');
+    expect(report(upgradeRingProblems(scensUp(''), 'x', 'light'))).toBe('');
+  });
+
+  it('reads a gradient as its colour stops, in order, without positions and hints', () => {
+    expect(gradientStops('none', BLACK)).toBe(null);
+    expect(gradientStops('linear-gradient(135deg, #6D4AFF, #936DFF)', BLACK).map(hex)).toEqual(['#6D4AFF', '#936DFF']);
+    expect(gradientStops('linear-gradient(to right, red 10%, 40%, white 60% 80%, currentColor)', BLACK).map(hex)).toEqual(['#FF0000', '#FFFFFF', '#000000']);
+  });
+
+  it('judges the message at every point of the gradient, between the stops too', () => {
+    // White on the light stop the upgrade toast used to end on.
+    expect(judgeUp('.upgrade-toast { background: linear-gradient(135deg, #000000, #936DFF); }')).toContain('x light rest: message text #FFFFFF on #936DFF is 3.58:1, needs 4.5:1');
+    // Black on red to cyan: both stops pass, the blend between them does not.
+    const dip = judgeUp('.upgrade-toast { background: linear-gradient(90deg, #FF0000, #00FFFF); color: #000000; }');
+    expect(dip).toMatch(/x light rest: message text #000000 on #[0-9A-F]{6} is 4\.0\d:1/);
+    expect(dip).not.toContain('on #FF0000');
+  });
+
+  it('judges the button label in every state, and a ring against the whole gradient', () => {
+    expect(judgeUp('.upgrade-toast-btn:hover { background: #F0EDFF; color: #6D4AFF; }')).toContain('x light hover: button label #6D4AFF on #F0EDFF is 4.48:1, needs 4.5:1');
+    expect(judgeUp('.upgrade-toast-btn:focus-visible { outline-color: #333333; }')).toContain('x light focus-visible: button focus ring #333333 on #333333 is 1.00:1, needs 3:1');
+    expect(report(upgradeRingProblems(scensUp('.upgrade-toast-btn:focus-visible { outline: auto; }'), 'x', 'light'))).toContain('x light focus-visible: no ring of its own on :focus-visible');
+  });
+
+  it('stops at a gradient that may not fill the toast, and wants the ring in every keyboard-focus state', () => {
+    expect(judgeUp('.upgrade-toast { background-size: 40% 100%; background-repeat: no-repeat; }')).toContain('x light rest: the upgrade toast has background-size: 40% 100%');
+    expect(judgeUp('.upgrade-toast { background: linear-gradient(135deg, #000000, #333333) 0 0 / 30% 100% no-repeat; }')).toContain('x light rest: the upgrade toast has background: linear-gradient');
+    expect(report(upgradeRingProblems(scensUp('.upgrade-toast-btn:hover { outline: none; }'), 'x', 'light'))).toContain('x light hover+focus-visible: no ring of its own on :focus-visible');
+  });
+
+  it('stops at a surface it cannot read instead of guessing', () => {
+    expect(() => judgeUp('.upgrade-toast { background: linear-gradient(135deg in oklab, #000000, #333333); }')).toThrow(/oklab/);
+    expect(() => judgeUp('.upgrade-toast { background: radial-gradient(#000000, #333333); }')).toThrow(/not one linear gradient/);
+    expect(() => judgeUp('.upgrade-toast { background: linear-gradient(#000000, oklch(0.3 0.1 280)); }')).toThrow(/colour not understood/);
+    expect(judgeUp('.upgrade-toast { opacity: .9; }')).toContain('x light rest: the upgrade toast is see-through');
+  });
+});
+
+describe('the upgrade toast, in every theme and colour scheme', () => {
+  it('judges what showUpgradePrompt builds, with the rules popup.css has for it', () => {
+    const fn = /\n( *)function showUpgradePrompt\(([\s\S]*?)\n\1\}\n/.exec(read('popup', 'popup.js'));
+    expect(fn, 'showUpgradePrompt in popup.js').not.toBe(null);
+    expect(fn[2]).toContain("toast.className = 'upgrade-toast';");
+    expect(fn[2]).toContain("const msg = document.createElement('span');");
+    expect(fn[2]).toContain("btn.className = 'upgrade-toast-btn';");
+    expect(fn[2]).toMatch(/toast\.appendChild\(msg\);\s*toast\.appendChild\(btn\);\s*document\.body\.appendChild\(toast\);/);
+    const styled = (sel) => UPGRADE_SCENARIOS.every((sc) => sc.rules.some((r) => r.selectors.some((s) => s.text === sel)));
+    expect(styled('.upgrade-toast')).toBe(true);
+    expect(styled('.upgrade-toast-btn')).toBe(true);
+  });
+
+  it.each(CASES)('%s: the message and the button read at AA at every point of the gradient, at rest, under the pointer, pressed and focused', (_, theme, scheme) => {
+    expect(report(problemsIn(UPGRADE_SCENARIOS, theme, scheme, lookUpgrade))).toBe('');
+  });
+
+  it('rings the button on keyboard focus with an outline of its own', () => {
+    const problems = CASES.flatMap(([, theme, scheme]) => upgradeRingProblems(UPGRADE_SCENARIOS, theme, scheme));
+    expect(report(problems)).toBe('');
+  });
+});
+
+// Scribe's Generate and Replace buttons carry the same white-on-gradient. With
+// white text on a two-stop sRGB gradient the worst point is always a stop, so
+// the stops are judged, at rest and under the hover's brightness(1.06).
+describe("Scribe's primary buttons", () => {
+  const css = read('popup', 'popup.css');
+  const at = css.indexOf('.scribe-btn-primary {');
+  const rule = css.slice(at, css.indexOf('}', at));
+  const hover = /\.scribe-btn-primary:hover\s*\{\s*filter:\s*brightness\(([\d.]+)\);\s*\}/.exec(css);
+  const image = /background:\s*(linear-gradient\([^;]*\));/.exec(rule);
+  const brighten = (c, k) => ({ r: Math.min(255, c.r * k), g: Math.min(255, c.g * k), b: Math.min(255, c.b * k), a: c.a });
+
+  it('read white text at AA on every stop of the gradient, at rest and under the pointer', () => {
+    expect(at).toBeGreaterThan(-1);
+    expect(image).not.toBeNull();
+    expect(/color:\s*#fff\b/i.test(rule)).toBe(true);
+    expect(hover).not.toBeNull();
+    const stops = gradientStops(image[1], WHITE);
+    expect(stops.length).toBe(2);
+    const k = Number(hover[1]);
+    const problems = [];
+    for (const s of stops) {
+      if (contrast(WHITE, s) < 4.5) problems.push('rest: white on ' + hex(s) + ' is ' + contrast(WHITE, s).toFixed(2));
+      const lit = brighten(s, k);
+      if (contrast(WHITE, lit) < 4.5) problems.push('hover: white on ' + hex(lit) + ' is ' + contrast(WHITE, lit).toFixed(2));
+    }
+    expect(problems).toEqual([]);
   });
 });

@@ -60,6 +60,12 @@ compares the two.
 - Reply, reply all and forward in the popup, and compose in the popup or in Proton Mail:
   rich-text editor, contact autocomplete, encrypted drafts, scheduled send and expiring
   messages
+- In Firefox, email (mailto:) links on web pages open in Mail Checker's compose window,
+  filled in from the link, when compose is set to the popup; otherwise in Proton Mail on
+  the web. Choose "Mail Checker for Proton Mail" when Firefox asks which application to
+  use (it asks again after each extension update). In private windows, where it is offered
+  only when the extension may run there, links open in Proton Mail on the web, so nothing
+  leaves private browsing
 - Send, reply and forward from any +alias of your Proton addresses
   (`name+shop@yourdomain`), even one that has never received mail, and choose which of
   your addresses a new mail comes from
@@ -74,8 +80,8 @@ compares the two.
 - 18 more themes, your choice of light or dark, popup size, density and custom CSS
 - Your own verification-code patterns, and settings export, import and sync
 
-The AI assistant also needs Proton Scribe on your Proton account, set to run on Proton's
-servers.
+The AI assistant also needs a Proton plan that includes the writing assistant (Proton Scribe
+or Lumo), set to run on Proton's servers.
 
 **14-day free trial:** click **Start 14-Day Free Trial** at the top of the extension's
 settings. It needs no payment details and is offered once. When it ends, the free limits
@@ -135,6 +141,18 @@ the Firefox files (needs bash and 7-Zip's `7z`).
 
 Details: the [privacy policy](https://apps.olausson.de/privacy-policy.txt), and
 [docs/permissions.md](docs/permissions.md) for what each permission is used for.
+
+## Proton sessions
+
+Each account you add to Mail Checker, in each browser and browser profile, has its own
+signed-in Proton session.
+
+**Does ending sessions in Proton sign Mail Checker out?** Yes. If you revoke those sessions in
+your Proton account (**Security and privacy → Session management**), or use Proton's option to
+sign out on all devices, Mail Checker is signed out too, and you need to sign that account in
+again. Removing an account in Mail Checker also tries to end its Proton session, which can fail
+after a long idle period; uninstalling the extension does not end sessions. Proton ends unused
+sessions on its own after a while.
 
 ## License
 

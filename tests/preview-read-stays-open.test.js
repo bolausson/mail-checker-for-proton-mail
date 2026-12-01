@@ -158,6 +158,8 @@ function popup({ openId = 'm2', reply = () => ({ ok: true }), settings = {} } = 
     _renderReplyAttachments: () => {},
     replySendOpts: null,
     replyDriveShare: null,
+    composePanel: Object.assign(document.createElement('div'), { className: 'hidden' }),
+    _leftReply: () => {}, _linkWindowDone: () => {}, _keptDraftNotShown: () => {},
   };
   const messages = [message('m1', 300), message('m2', 200), message('m3', 100)];
   const state = {
@@ -168,6 +170,8 @@ function popup({ openId = 'm2', reply = () => ({ ok: true }), settings = {} } = 
     _replyAttachments: [],
     _replyEditorOpen: false,
     _replyBaseline: '',
+    _replyRecipientsBaseline: '',
+    _linkWindow: false,
   };
   Object.assign(box, sandbox(NAMES, env, state));
   return {
@@ -486,14 +490,16 @@ describe('render() hands the preview to the reconcile step', () => {
 describe('a reply to a message read while open survives the popup closing', () => {
   const chip = () => ({ getChips: () => [], getPending: () => '', addChip() {}, setPending() {} });
 
-  function drafts({ listed = ['m1'], getMessage = null } = {}) {
+  function drafts({ listed = ['m1'], getMessage = null, hold = null, getDraft = null } = {}) {
     const sent = [];
     const opened = [];
     const cleared = [];
     let stored = null;
+    const box = {};
+    let composeIsOpen = false;
     const env = {
       document,
-      composePanel: { classList: { contains: () => true } },
+      composePanel: { classList: { contains: () => !composeIsOpen } },
       replyText: { value: 'my reply' },
       replyBody: document.createElement('div'),
       replyFromSelect: { value: '' },
@@ -506,20 +512,27 @@ describe('a reply to a message read while open survives the popup closing', () =
       _draftReplyBody: () => '<p>my reply</p>',
       _historyFor: () => null,
       _noteDraftSave: () => {},
+      _ensureDraftId: () => 'draft-1',
       _updateReplyModeUI: () => {},
       _showSavedAt: () => {},
       _setHTML: () => {},
       _resolveDraftCidImages: () => {},
       _renderReplyAttachments: () => {},
       _clearDraft: () => { cleared.push(true); },
-      openPreview: async (msg, opts) => { opened.push({ id: msg.ID, opts, msg }); },
+      // As the real one: the message is shown at once, with no reply open,
+      // and its body loads after (`hold`).
+      openPreview: async (msg, opts) => {
+        opened.push({ id: msg.ID, opts, msg });
+        box.set({ _selectedMsg: msg, _replyEditorOpen: false, _openSeq: box.get()._openSeq + 1 });
+        if (hold) await hold;
+      },
       console,
       browser: {
         runtime: {
           sendMessage: async (msg) => {
             sent.push(msg);
             if (msg.type === 'SAVE_DRAFT') { stored = msg.draft; return { success: true }; }
-            if (msg.type === 'GET_DRAFT') return stored;
+            if (msg.type === 'GET_DRAFT') return getDraft ? getDraft(stored) : stored;
             if (msg.type === 'GET_MESSAGE') return getMessage ? getMessage(msg) : { error: 'offline' };
             return null;
           },
@@ -528,34 +541,34 @@ describe('a reply to a message read while open survives the popup closing', () =
     };
     const state = {
       _restoringDraft: false,
+      _draftId: '',
       _replyEditorOpen: true,
       _replyMode: 'reply',
       _replyAttachments: [],
       _selectedMsg: message('m2', 200),
       _readWhileOpenId: null,
+      _openSeq: 0,
+      _linkWindow: false,
       _savedState: {
         messages: listed.map((id) => message(id, 100)),
         accounts: [{ id: 'acc1', email: 'user@example.com' }],
       },
     };
-    const fns = sandbox(['_saveDraft', '_restoreDraft', '_fetchReadMessage'], env, state);
-    return { ...fns, sent, opened, cleared, stored: () => stored };
+    const fns = sandbox(['_saveDraft', '_restoreDraft', '_fetchMessage', '_fetchReadMessage'], env, state);
+    Object.assign(box, fns);
+    const restore = () => { fns.set({ _selectedMsg: null, _replyEditorOpen: false }); return fns._restoreDraft(); };
+    return { ...fns, _restoreDraft: restore, sent, opened, cleared, stored: () => stored, composeOpen: (v) => { composeIsOpen = v; } };
   }
 
   const fetched = (msg) => ({
     message: { ...message(msg.messageId, 200), Unread: 0, _accountId: undefined, Body: 'armored', DecryptedBody: '<p>hi</p>' },
   });
 
-  it('the saved draft says the message was read while open', () => {
+  it('the saved draft names its message; no read flag is needed, any unlisted message is fetched', () => {
     const d = drafts();
     d.set({ _readWhileOpenId: 'm2' });
     d._saveDraft();
-    expect(d.stored()).toMatchObject({ type: 'reply', selectedMsgId: 'm2', selectedMsgRead: true });
-  });
-
-  it('an ordinary reply draft does not', () => {
-    const d = drafts();
-    d._saveDraft();
+    expect(d.stored()).toMatchObject({ type: 'reply', selectedMsgId: 'm2', selectedMsgAccountId: 'acc1' });
     expect(d.stored().selectedMsgRead).toBeUndefined();
   });
 
@@ -600,12 +613,198 @@ describe('a reply to a message read while open survives the popup closing', () =
     expect(d.sent.map((m) => m.type)).not.toContain('GET_MESSAGE');
   });
 
-  it('a draft for an unlisted message not read here is dropped as before', async () => {
+  it('a draft for a message read or moved elsewhere comes back too: fetched, with the id its parked files carry', async () => {
+    // It used to be dropped, and the files and Drive links picked for it
+    // with it at the next pick-up.
     const d = drafts({ getMessage: fetched });
+    d._saveDraft();
+    const id = d.stored().id;
+    d.set({ _draftId: '' });
+    expect(await d._restoreDraft()).toBe(true);
+    expect(d.cleared).toEqual([]);
+    expect(d.sent.filter((m) => m.type === 'GET_MESSAGE')).toEqual([{ type: 'GET_MESSAGE', messageId: 'm2', accountId: 'acc1' }]);
+    expect(d.opened.map((o) => [o.id, o.opts])).toEqual([['m2', { force: true, readWhileOpen: true }]]);
+    expect(d.get()._draftId).toBe(id);
+  });
+
+  it('is dropped only when its message is gone: Proton says it does not exist, or its account was removed', async () => {
+    const d = drafts({ getMessage: () => ({ error: 'Message does not exist', gone: true }) });
+    d._saveDraft();
+    expect(await d._restoreDraft()).toBe(false);
+    expect(d.cleared).toEqual([true]);
+    expect(d.opened).toEqual([]);
+  });
+
+  it('is kept when the answer says nothing either way, or the background is away', async () => {
+    for (const getMessage of [() => ({ error: 'HTTP 500' }), () => ({ error: 'x', gone: 'yes' }), () => null, () => { throw new Error('no background'); }]) {
+      const d = drafts({ getMessage });
+      d._saveDraft();
+      expect(await d._restoreDraft()).toBe(false);
+      expect(d.cleared).toEqual([]);
+    }
+  });
+
+  it('left while its message loads (the inbox, another message, a list update): the reply stays stored and lands on nothing', async () => {
+    for (const shownNow of [null, message('m9', 50)]) {
+      let release;
+      const hold = new Promise((r) => { release = r; });
+      const d = drafts({ listed: ['m1', 'm2'], hold });
+      d._saveDraft();
+      const restoring = d._restoreDraft();
+      await new Promise((r) => setTimeout(r, 0));
+      d.set({ _selectedMsg: shownNow });
+      release();
+      expect(await restoring, String(shownNow && shownNow.ID)).toBe(false);
+      expect(d.get()._replyEditorOpen).toBe(false);
+      expect(d.get()._draftId).toBe('');
+      expect(d.cleared).toEqual([]);
+      expect(d.stored()).toMatchObject({ type: 'reply', selectedMsgId: 'm2' });
+    }
+  });
+
+  /** A restore whose message fetch waits; `during` runs while it waits.
+   *  `before`: state set before the restore starts. */
+  async function fetchHeld(during, before = {}) {
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const d = drafts({ getMessage: async (m) => { await gate; return fetched(m); } });
+    d._saveDraft();
+    d.set(before);
+    const restoring = d._restoreDraft();
+    await new Promise((r) => setTimeout(r, 0));
+    during(d);
+    release();
+    return { d, result: await restoring };
+  }
+
+  it('a message opened while the unlisted one is fetched stays: no forced open, the reply stays stored', async () => {
+    const N = message('m9', 50);
+    const { d, result } = await fetchHeld((x) => x.set({ _selectedMsg: N, _openSeq: x.get()._openSeq + 1 }));
+    expect(result).toBe(false);
+    expect(d.opened).toEqual([]);
+    expect(d.get()._selectedMsg).toBe(N);
+    expect(d.cleared).toEqual([]);
+    expect(d.stored()).toMatchObject({ type: 'reply', selectedMsgId: 'm2' });
+  });
+
+  it('opened and closed again while it was fetched: the restore gives way too, nothing pops up over the inbox', async () => {
+    const { d, result } = await fetchHeld((x) => x.set({ _selectedMsg: null, _openSeq: x.get()._openSeq + 1 }));
+    expect(result).toBe(false);
+    expect(d.opened).toEqual([]);
+    expect(d.stored()).toMatchObject({ type: 'reply', selectedMsgId: 'm2' });
+  });
+
+  it('a link window that let go while the message was fetched does not get the reply: it stays stored', async () => {
+    // The window shows no kept reply without the guard that keeps a second
+    // window off the one draft slot.
+    const { d, result } = await fetchHeld((x) => x.set({ _linkWindow: false }), { _linkWindow: true });
+    expect(result).toBe(false);
+    expect(d.opened).toEqual([]);
+    expect(d.stored()).toMatchObject({ type: 'reply', selectedMsgId: 'm2' });
+    // Still a link window when the message arrives: the reply is shown there.
+    const kept = await fetchHeld(() => {}, { _linkWindow: true });
+    expect(kept.result).toBe(true);
+    expect(kept.d.opened.map((o) => o.id)).toEqual(['m2']);
+  });
+
+  it('the wait for the draft itself counts too (a listed message has no other): opened and closed meanwhile, or a link window let go', async () => {
+    for (const [before, during] of [[{}, { _selectedMsg: null, _openSeq: 1 }], [{ _linkWindow: true }, { _linkWindow: false }]]) {
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      const d = drafts({ listed: ['m1', 'm2'], getDraft: async (s) => { await gate; return s; } });
+      d._saveDraft();
+      d.set(before);
+      const restoring = d._restoreDraft();
+      await new Promise((r) => setTimeout(r, 0));
+      d.set(during);
+      release();
+      expect(await restoring, JSON.stringify(during)).toBe(false);
+      expect(d.opened, JSON.stringify(during)).toEqual([]);
+      expect(d.stored()).toMatchObject({ type: 'reply', selectedMsgId: 'm2' });
+    }
+  });
+
+  it('a compose opened while the draft or its message loaded: the restore gives way, the reply stays stored', async () => {
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const d = drafts({ getMessage: async (m) => { await gate; return fetched(m); } });
+    d._saveDraft();
+    const restoring = d._restoreDraft();
+    await new Promise((r) => setTimeout(r, 0));
+    d.composeOpen(true);
+    release();
+    expect(await restoring).toBe(false);
+    expect(d.opened).toEqual([]);
+    expect(d.get()._draftId).toBe('');
+    expect(d.stored()).toMatchObject({ type: 'reply', selectedMsgId: 'm2' });
+  });
+
+  it('a compose opened while its message\'s body loads, or while the draft itself loads: the restore gives way', async () => {
+    // After the forced open (the body load).
+    let release;
+    const hold = new Promise((r) => { release = r; });
+    const d = drafts({ listed: ['m1', 'm2'], hold });
+    d._saveDraft();
+    const restoring = d._restoreDraft();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(d.opened.map((o) => o.id)).toEqual(['m2']);
+    d.composeOpen(true);
+    release();
+    expect(await restoring).toBe(false);
+    expect(d.get()._replyEditorOpen).toBe(false);
+    expect(d.get()._draftId).toBe('');
+    expect(d.stored()).toMatchObject({ type: 'reply', selectedMsgId: 'm2' });
+    // While GET_DRAFT is answered: no open at all.
+    let answer;
+    const gate = new Promise((r) => { answer = r; });
+    const e = drafts({ listed: ['m1', 'm2'], getDraft: async (s) => { await gate; return s; } });
+    e._saveDraft();
+    const restoring2 = e._restoreDraft();
+    await new Promise((r) => setTimeout(r, 0));
+    e.composeOpen(true);
+    answer();
+    expect(await restoring2).toBe(false);
+    expect(e.opened).toEqual([]);
+  });
+
+  it('a draft that names no message can never be shown: dropped', async () => {
+    const d = drafts();
+    d.set({ _selectedMsg: { ...message('m2', 200), ID: '' } });
     d._saveDraft();
     expect(await d._restoreDraft()).toBe(false);
     expect(d.cleared).toEqual([true]);
     expect(d.sent.map((m) => m.type)).not.toContain('GET_MESSAGE');
+  });
+});
+
+describe('the background says when a message is gone for good', () => {
+  const BACKGROUND = readFileSync(join(ROOT, 'background', 'background.js'), 'utf-8');
+  const liftBg = (name) => {
+    const m = new RegExp('function ' + name + '\\(').exec(BACKGROUND);
+    return BACKGROUND.slice(m.index, block(BACKGROUND, BACKGROUND.indexOf(') {', m.index) + 1, name));
+  };
+  const gone = new Function('ProtonAccounts', liftBg('_messageGone') + '\nreturn _messageGone;')(
+    { getAccount: (id) => (id === 'acc1' ? { id } : null) });
+  const err = (code, status) => Object.assign(new Error('x'), { code, status });
+
+  it('for the codes Proton\'s web client reads as "does not exist", and for a removed account', () => {
+    // 2061: measured live 2026-11-29 for an id Proton cannot resolve (HTTP 400).
+    expect(gone(err(2061, 400), 'acc1')).toBe(true);
+    expect(gone(err(2501, 422), 'acc1')).toBe(true);
+    expect(gone(new Error('Account not found'), 'acc9')).toBe(true);
+  });
+
+  it('never for offline, a server error, a session problem or a refusal', () => {
+    expect(gone(new TypeError('NetworkError when attempting to fetch resource.'), 'acc1')).toBe(false);
+    expect(gone(err(undefined, 500), 'acc1')).toBe(false);
+    expect(gone(err(10013, 401), 'acc1')).toBe(false);
+    expect(gone(err(2011, 403), 'acc1')).toBe(false);
+    expect(gone(err(9001, 422), 'acc1')).toBe(false);
+  });
+
+  it('GET_MESSAGE carries it on every error', () => {
+    const at = BACKGROUND.indexOf("case 'GET_MESSAGE':");
+    expect(BACKGROUND.slice(at, at + 2500)).toMatch(/\} catch \(err\) \{[\s\S]*?sendResponse\(\{ error: err\.message, gone: _messageGone\(err, message\.accountId\) \}\);/);
   });
 });
 
@@ -621,7 +820,7 @@ describe('popping out a message read while open', () => {
     const state = {
       _savedState: { messages: listed.map((id) => message(id, 100)), accounts: [] },
     };
-    const fns = sandbox(['_maybeOpenDeepLinkedMessage', '_fetchReadMessage'], env, state);
+    const fns = sandbox(['_maybeOpenDeepLinkedMessage', '_fetchMessage', '_fetchReadMessage'], env, state);
     return { ...fns, opened };
   }
 

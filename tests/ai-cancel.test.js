@@ -201,6 +201,10 @@ function stubAccounts({ answers = false } = {}) {
       if (path === 'ai/v1/models') return { object: 'list', data: [{ id: 'lumo-x' }] };
       throw new Error('unexpected request ' + path);
     },
+    // A paying single user (an admin, so the organisation's settings are not
+    // read) with a Scribe seat. Not counted in net.requests: it is no request
+    // to the network in its own right here.
+    getUser: async () => ({ Subscribed: 1, NumAI: 1, NumLumo: 0, Role: 2 }),
     streamRequest: async (accountId, method, path, opts) => {
       net.signals.push(opts.signal);
       if (answers) { await opts.onText(await sealedDelta('Hello there.', opts)); return; }
@@ -458,6 +462,44 @@ describe('a message without a token keeps the old contract', () => {
     expect(await answered).toStrictEqual({ ok: false, error: 'GENERATION_FAIL' });
     expect(assistant.runAction).not.toHaveBeenCalled();
     expect(bg.runs.size).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The capability route: a click on a locked trigger asks past the cache
+// ---------------------------------------------------------------------------
+
+describe('the capability route passes the popup\'s force on', () => {
+  function capabilityRoute(assistant) {
+    return new Function('ProtonAIAssistant',
+      `return function handleMessage(message, sender, sendResponse) {\nswitch (message.type) {\n${caseBlock('AI_CAPABILITY')}\n}\n};`)(assistant);
+  }
+  const ask = (handle, message) => new Promise((resolve) => {
+    expect(handle({ type: 'AI_CAPABILITY', accountId: 'acct-7', ...message }, {}, resolve)).toBe(true);
+  });
+
+  it('answers from the cache, and past it when the popup forces', async () => {
+    stubAccounts();
+    const handle = capabilityRoute(AI);
+    expect((await ask(handle, {})).reason).toBe('ok');
+    const probe = net.requests;
+    expect(probe).toBeGreaterThan(0);
+    await ask(handle, {});
+    expect(net.requests).toBe(probe); // the cached answer
+    expect((await ask(handle, { force: true })).reason).toBe('ok');
+    expect(net.requests).toBe(probe * 2); // asked again
+  });
+
+  it.each([
+    ['force: true', true, true],
+    ['the string "true"', 'true', false],
+    ['1', 1, false],
+    ['no flag', undefined, false],
+  ])('%s', async (_, force, forced) => {
+    const getCapability = vi.fn(async () => ({ available: true, mode: 'server', reason: 'ok' }));
+    const handle = capabilityRoute({ getCapability });
+    await ask(handle, force === undefined ? {} : { force });
+    expect(getCapability.mock.calls).toEqual([['acct-7', { force: forced }]]);
   });
 });
 

@@ -2,8 +2,10 @@
  * Scribe, the server-mode writing assistant (background/ai-assistant.js).
  *
  * Nothing here talks to a server. ProtonAccounts is a stub: request() answers
- * the two capability probes from a table, and streamRequest() records its
- * arguments and plays scripted chunks into onText. The crypto is real: the
+ * the capability probes (the settings, the model list, the trial date and the
+ * organisation's settings) from a table, getUser() hands out the plan fields,
+ * and streamRequest() records its arguments and plays scripted chunks into
+ * onText. The crypto is real: the
  * vendored OpenPGP.js seals the request key, Node's WebCrypto runs AES-GCM,
  * and the tests open what the module sent with their own code, so a wrong
  * associated-data string, IV layout or key fails here instead of on Proton's
@@ -32,7 +34,7 @@ const SOURCE = readFileSync(join(ROOT, 'background', 'ai-assistant.js'), 'utf-8'
 const ACCOUNT = 'acct-7';
 const OTHER_ACCOUNT = 'acct-8';
 const REWRITE_ACTIONS = ['proofread', 'formal', 'friendly', 'expand', 'shorten'];
-const ERROR_CODES = ['NO_ENTITLEMENT', 'DEVICE_MODE', 'OFF', 'APP_VERSION', 'TIMEOUT',
+const ERROR_CODES = ['NO_ENTITLEMENT', 'SETUP_REQUIRED', 'DEVICE_MODE', 'OFF', 'APP_VERSION', 'TIMEOUT',
   'RATE_LIMITED', 'HARMFUL', 'REJECTED', 'TOO_LONG', 'ABORTED', 'GENERATION_FAIL'];
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -103,6 +105,14 @@ function apiError(status, code, extra) {
 }
 
 const flag = (value) => ({ Code: 1000, UserSettings: { AIAssistantFlags: value } });
+// The plan fields Proton Mail decides Scribe on (User.Subscribed, NumAI, NumLumo,
+// and Role for the organisation's switch). Role 2, an admin, is what a paying
+// single user is; a member (Role 1) also has the organisation's settings read.
+const PAID_WITH_SEAT = { Subscribed: 1, NumAI: 1, NumLumo: 0, Role: 2 };
+const MEMBER_WITH_SEAT = { Subscribed: 1, NumAI: 1, NumLumo: 0, Role: 1 };
+const FREE = { Subscribed: 0, NumAI: 0, NumLumo: 0, Role: 0 };
+const orgSwitch = (value) => ({ Code: 1000, ShowScribeWritingAssistant: value, ShowAIAssistant: true });
+const trialFeature = (value) => ({ Code: 1000, Features: [{ Code: 'ComposerAssistantTrialStartDate', Value: value, Type: 'integer' }] });
 const MODELS = { object: 'list', data: [{ id: 'lumo-x' }] };
 const NO_MODELS = { object: 'list', data: [] };
 
@@ -145,7 +155,8 @@ async function materialise(chunk, opts) {
 
 /**
  * Install a ProtonAccounts stub.
- *   settings, models: a body to resolve with, an Error to reject with, or a
+ *   settings, models, user, features, orgSettings:
+ *                     a body to resolve with, an Error to reject with, or a
  *                     function returning (a promise of) either
  *   chunks:           strings or sealedToken() markers fed to onText, or a
  *                     function of the call's options returning them
@@ -153,7 +164,10 @@ async function materialise(chunk, opts) {
  *                     after the chunks (any value, undefined included)
  */
 function stubAccounts(options = {}) {
-  const { settings = flag(2), models = MODELS, chunks = [sealedToken('Hello there.')] } = options;
+  const {
+    settings = flag(2), models = MODELS, chunks = [sealedToken('Hello there.')],
+    user = PAID_WITH_SEAT, features = trialFeature(0), orgSettings = orgSwitch(true),
+  } = options;
   const rejects = Object.prototype.hasOwnProperty.call(options, 'streamError');
   const answer = async (spec) => {
     const value = typeof spec === 'function' ? await spec() : spec;
@@ -164,8 +178,12 @@ function stubAccounts(options = {}) {
     request: vi.fn((accountId, method, path) => {
       if (method === 'GET' && path === 'core/v4/settings') return answer(settings);
       if (method === 'GET' && path === 'ai/v1/models') return answer(models);
+      if (method === 'GET' && path === 'core/v4/features') return answer(features);
+      if (method === 'GET' && path === 'core/v4/organizations/settings') return answer(orgSettings);
       return Promise.reject(new Error(`unexpected request ${method} ${path}`));
     }),
+    // Kept apart from request, so the request counts in these tests stay as they were.
+    getUser: vi.fn(() => answer(user)),
     streamRequest: vi.fn(async (accountId, method, path, opts) => {
       const list = typeof chunks === 'function' ? await chunks(opts) : chunks;
       for (const chunk of list) await opts.onText(await materialise(chunk, opts));
@@ -331,22 +349,23 @@ describe('loading and API shape', () => {
 describe('capability', () => {
   it.each([
     ['flag 2', flag(2), MODELS, true, 'server', 'ok'],
-    ['flag 0 (never chosen)', flag(0), MODELS, true, 'server', 'ok'],
+    ['flag 0 (never chosen: Proton Mail asks first)', flag(0), MODELS, false, 'unset', 'unset'],
     ['no flag', { UserSettings: {} }, MODELS, true, 'server', 'ok'],
     ['a flat body', { AIAssistantFlags: 2 }, MODELS, true, 'server', 'ok'],
     ['an unknown flag', flag(7), MODELS, true, 'server', 'ok'],
     ['flag 1 (off)', flag(1), MODELS, false, 'off', 'off'],
     ['flag 3 (run on device)', flag(3), MODELS, false, 'device', 'device-mode'],
-    ['an empty model list', flag(2), NO_MODELS, false, 'server', 'no-entitlement'],
+    // The plan rule has allowed this account, so the model list makes no claim about the plan.
+    ['an empty model list', flag(2), NO_MODELS, false, 'server', 'error'],
     ['the older Models list', flag(2), { Models: [{ ID: 'a1' }] }, true, 'server', 'ok'],
     ['5003 from the models probe, even in device mode', flag(3), apiError(400, 5003), false, 'device', 'app-version'],
-    ['a failed settings probe (fail open)', apiError(500), MODELS, true, 'server', 'ok'],
+    ['a failed settings probe (the choice is unknown: refused)', apiError(500), MODELS, false, 'server', 'error'],
     ['both probes failing', apiError(500), apiError(503), false, 'server', 'error'],
     ['models 502', flag(2), apiError(502), false, 'server', 'error'],
     ['models 429', flag(2), apiError(429), false, 'server', 'error'],
     ['models failing without a status', flag(2), new Error('Account not found'), false, 'server', 'error'],
-    ['models 403', flag(2), apiError(403), false, 'server', 'no-entitlement'],
-    ['models 422', flag(2), apiError(422), false, 'server', 'no-entitlement'],
+    ['models 403', flag(2), apiError(403), false, 'server', 'error'],
+    ['models 422', flag(2), apiError(422), false, 'server', 'error'],
     ['models 403 while off', flag(1), apiError(403), false, 'off', 'off'],
   ])('%s', async (_, settings, models, available, mode, reason) => {
     const stub = stubAccounts({ settings, models });
@@ -355,6 +374,218 @@ describe('capability', () => {
       [ACCOUNT, 'GET', 'core/v4/settings'],
       [ACCOUNT, 'GET', 'ai/v1/models'],
     ]));
+  });
+
+  describe("Proton Mail's plan rule (User.Subscribed, NumAI, NumLumo, trial)", () => {
+    const DAY = 86400;
+    const now = () => Math.floor(Date.now() / 1000);
+    const NO_SEAT = { Subscribed: 1, NumAI: 0, NumLumo: 0, Role: 2 };
+    it.each([
+      ['a free account, even with a model list', FREE, trialFeature(0), false, 'no-entitlement'],
+      ['a free account that somehow holds a seat', { ...FREE, NumAI: 1 }, trialFeature(0), false, 'no-entitlement'],
+      ['paid with a Scribe seat', PAID_WITH_SEAT, trialFeature(0), true, 'ok'],
+      ['paid with a Lumo seat', { Subscribed: 64, NumAI: 0, NumLumo: 1, Role: 2 }, trialFeature(0), true, 'ok'],
+      ['paid without a seat, trial never started', NO_SEAT, trialFeature(0), false, 'no-entitlement'],
+      ['paid without a seat, trial running', NO_SEAT, () => trialFeature(now() - DAY), true, 'ok'],
+      ['paid without a seat, trial ended', NO_SEAT, () => trialFeature(now() - 15 * DAY), false, 'no-entitlement'],
+      ['paid without a seat, no trial feature in the answer', NO_SEAT, { Code: 1000, Features: [] }, false, 'no-entitlement'],
+      ['paid without a seat, trial probe failing', NO_SEAT, apiError(500), false, 'error'],
+      ['a User object without the plan fields', { Subscribed: 1 }, trialFeature(0), false, 'error'],
+      ['the user probe failing', apiError(502), trialFeature(0), false, 'error'],
+    ])('%s', async (_, user, features, available, reason) => {
+      stubAccounts({ user, features });
+      expect(await AI.getCapability(ACCOUNT)).toStrictEqual({ available, mode: 'server', reason });
+    });
+
+    describe('the trial lasts 14 days', () => {
+      // A window without a clock change, so 14 calendar days are 14 * 24 hours.
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-06-20T12:00:00Z'));
+      });
+      afterEach(() => { vi.useRealTimers(); });
+
+      it.each([
+        ['one minute before its end', 14 * DAY - 60, true, 'ok'],
+        ['one minute after its end', 14 * DAY + 60, false, 'no-entitlement'],
+      ])('%s', async (_, age, available, reason) => {
+        stubAccounts({ user: NO_SEAT, features: trialFeature(now() - age) });
+        expect(await AI.getCapability(ACCOUNT)).toStrictEqual({ available, mode: 'server', reason });
+      });
+    });
+
+    // Edge values: anything that is not a plain number is an unknown, never a zero.
+    it.each([
+      ['a User object without NumLumo', { Subscribed: 1, NumAI: 1, Role: 2 }],
+      ['a User object without NumAI', { Subscribed: 1, NumLumo: 0, Role: 2 }],
+      ['a User object without Subscribed', { NumAI: 1, NumLumo: 0, Role: 2 }],
+      ['Subscribed sent as a string', { ...PAID_WITH_SEAT, Subscribed: '1' }],
+      ['no User object at all', null],
+    ])('%s: unknown, so refused and not cached', async (_, user) => {
+      const stub = stubAccounts({ user });
+      expect(await AI.getCapability(ACCOUNT)).toStrictEqual({ available: false, mode: 'server', reason: 'error' });
+      await AI.getCapability(ACCOUNT);
+      expect(stub.getUser).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ['a trial date sent as a string', () => trialFeature(String(now() - DAY)), false, 'no-entitlement'],
+      ['the trial feature listed after another one', () => ({ Code: 1000, Features: [
+        { Code: 'SomethingElse', Value: now() - DAY }, { Code: 'ComposerAssistantTrialStartDate', Value: now() - DAY },
+      ] }), true, 'ok'],
+      ['another feature only, with a running date', () => ({ Code: 1000, Features: [{ Code: 'SomethingElse', Value: now() - DAY }] }), false, 'no-entitlement'],
+      ['a trial date in the future', () => trialFeature(now() + DAY), true, 'ok'],
+    ])('paid without a seat, %s', async (_, features, available, reason) => {
+      stubAccounts({ user: NO_SEAT, features });
+      expect(await AI.getCapability(ACCOUNT)).toStrictEqual({ available, mode: 'server', reason });
+    });
+
+    it('reads a string flag "0" as never chosen', async () => {
+      stubAccounts({ settings: { Code: 1000, UserSettings: { AIAssistantFlags: '0' } } });
+      expect(await AI.getCapability(ACCOUNT)).toStrictEqual({ available: false, mode: 'unset', reason: 'unset' });
+    });
+
+    describe('the trial counts calendar days across a clock change', () => {
+      // 14:00 CEST on 18 October 2026. Berlin's clocks go back on 25 October, so 14 calendar
+      // days end at 14:00 CET on 1 November (13:00 UTC); 14 times 24 hours would end at 12:00 UTC.
+      const START = Date.parse('2026-10-18T12:00:00Z') / 1000;
+      let tzBefore;
+      let zoneBefore;
+      beforeEach(() => {
+        tzBefore = process.env.TZ;
+        zoneBefore = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        process.env.TZ = 'Europe/Berlin';
+        vi.useFakeTimers({ toFake: ['Date'] });
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+        // On Windows, deleting TZ keeps the last zone set, so switch back to the old one first.
+        process.env.TZ = tzBefore === undefined ? zoneBefore : tzBefore;
+        if (tzBefore === undefined) delete process.env.TZ;
+      });
+
+      it('runs the test in Berlin time (a pool that ignores a runtime TZ fails here, not silently)', () => {
+        expect(new Date(START * 1000).getTimezoneOffset()).toBe(-120);
+      });
+
+      it.each([
+        ['at 12:30 UTC on the last day, which fixed 24-hour days would have ended', '2026-11-01T12:30:00Z', true, 'ok'],
+        ['at 13:30 UTC on the last day', '2026-11-01T13:30:00Z', false, 'no-entitlement'],
+      ])('%s', async (_, at, available, reason) => {
+        vi.setSystemTime(new Date(at));
+        stubAccounts({ user: NO_SEAT, features: trialFeature(START) });
+        expect(await AI.getCapability(ACCOUNT)).toStrictEqual({ available, mode: 'server', reason });
+      });
+    });
+
+    describe("the organisation's switch (OrganizationSettings.ShowScribeWritingAssistant)", () => {
+      const orgAsked = (stub) => stub.request.mock.calls.filter((c) => c[2] === 'core/v4/organizations/settings').length;
+      it.each([
+        ['hides it from a member', MEMBER_WITH_SEAT, orgSwitch(false), false, 'off', 1],
+        ['hides it from a member when it is 0', MEMBER_WITH_SEAT, orgSwitch(0), false, 'off', 1],
+        ['leaves a member alone when it is on', MEMBER_WITH_SEAT, orgSwitch(true), true, 'ok', 1],
+        ['counts as on when the answer leaves it out', MEMBER_WITH_SEAT, { Code: 1000 }, true, 'ok', 1],
+        ['counts as on when the read fails, as Proton Mail falls back to its defaults', MEMBER_WITH_SEAT, apiError(500), true, 'ok', 1],
+        ['is not asked for an admin', PAID_WITH_SEAT, orgSwitch(false), true, 'ok', 0],
+        ['is not asked for a free account, which gets the upsell', FREE, orgSwitch(false), false, 'no-entitlement', 0],
+        ['hides it from a member without a seat before the trial is asked', { ...MEMBER_WITH_SEAT, NumAI: 0 }, orgSwitch(false), false, 'off', 1],
+        ['asks for any non-admin, a missing Role included', { Subscribed: 1, NumAI: 1, NumLumo: 0 }, orgSwitch(false), false, 'off', 1],
+        ['hides it when the switch is null, as Proton keeps a null over its defaults', MEMBER_WITH_SEAT, orgSwitch(null), false, 'off', 1],
+        ['counts as on when the body is empty', MEMBER_WITH_SEAT, null, true, 'ok', 1],
+      ])('%s', async (_, user, orgSettings, available, reason, asks) => {
+        const stub = stubAccounts({ user, orgSettings });
+        expect(await AI.getCapability(ACCOUNT)).toStrictEqual({ available, mode: 'server', reason });
+        expect(orgAsked(stub)).toBe(asks);
+        if (reason === 'off') expect(stub.request.mock.calls.some((c) => c[2] === 'core/v4/features')).toBe(false);
+      });
+    });
+
+    it('decides in the order Proton Mail does', async () => {
+      const ORG_OFF = { user: MEMBER_WITH_SEAT, orgSettings: orgSwitch(false) };
+      const cases = [
+        // Hidden first: the account's own switch, an app version Proton refuses.
+        [{ user: FREE, settings: flag(1) }, 'off'],
+        [{ user: FREE, models: apiError(400, 5003) }, 'app-version'],
+        // Then the upsell, before the setup step and before "Run on device".
+        [{ user: FREE, settings: flag(3) }, 'no-entitlement'],
+        [{ user: FREE, settings: flag(0) }, 'no-entitlement'],
+        // The organisation's switch hides it as the account's own does.
+        [{ ...ORG_OFF, settings: flag(0) }, 'off'],
+        [{ ...ORG_OFF, settings: flag(3) }, 'off'],
+        // An allowed account: the setup step, then "Run on device".
+        [{ settings: flag(0) }, 'unset'],
+        [{ settings: flag(3) }, 'device-mode'],
+        [{ settings: flag(0), models: NO_MODELS }, 'unset'],
+        // An unknown plan does not outweigh an answer that needs no plan.
+        [{ user: apiError(502), settings: flag(1) }, 'off'],
+        [{ user: apiError(502), models: apiError(400, 5003) }, 'app-version'],
+        [{ user: { Subscribed: 1 }, settings: flag(1) }, 'off'],
+        // An unreadable setting refuses before any verdict that rests on it.
+        [{ settings: apiError(503) }, 'error'],
+        [{ user: FREE, settings: apiError(503) }, 'error'],
+        [{ settings: apiError(503), models: apiError(400, 5003) }, 'app-version'],
+      ];
+      for (const [options, reason] of cases) {
+        AI.clearCapability();
+        stubAccounts(options);
+        expect((await AI.getCapability(ACCOUNT)).reason, JSON.stringify(options)).toBe(reason);
+      }
+    });
+
+    it('refuses a free account before anything is sent, and never starts a trial', async () => {
+      const stub = stubAccounts({ user: FREE });
+      const res = await AI.runAction({ accountId: ACCOUNT, action: 'friendly', text: 'Hi there' });
+      expect(res).toStrictEqual({ ok: false, error: 'NO_ENTITLEMENT' });
+      expect(stub.streamRequest).not.toHaveBeenCalled();
+      expect(stub.request.mock.calls.every((c) => c[1] === 'GET')).toBe(true);
+    });
+
+    it('refuses a paid account without a seat or trial date, and never starts the trial', async () => {
+      // The one case in which Proton Mail would start the 14-day trial (trial-not-started).
+      const stub = stubAccounts({ user: NO_SEAT, features: trialFeature(0) });
+      const res = await AI.runAction({ accountId: ACCOUNT, action: 'friendly', text: 'Hi there' });
+      expect(res).toStrictEqual({ ok: false, error: 'NO_ENTITLEMENT' });
+      expect(stub.streamRequest).not.toHaveBeenCalled();
+      expect(stub.request.mock.calls.map((c) => c[1])).toEqual(['GET', 'GET', 'GET']);
+      expect(stub.request.mock.calls.filter((c) => c[2] === 'core/v4/features').map((c) => c[1])).toEqual(['GET']);
+    });
+
+    it('sends an account that never chose to the setup step, and never chooses for it', async () => {
+      const stub = stubAccounts({ settings: flag(0) });
+      const res = await AI.runAction({ accountId: ACCOUNT, action: 'friendly', text: 'Hi there' });
+      expect(res).toStrictEqual({ ok: false, error: 'SETUP_REQUIRED' });
+      expect(stub.streamRequest).not.toHaveBeenCalled();
+      expect(stub.request.mock.calls.every((c) => c[1] === 'GET')).toBe(true);
+      // A definite answer: remembered like the others.
+      const before = stub.request.mock.calls.length;
+      expect((await AI.getCapability(ACCOUNT)).reason).toBe('unset');
+      expect(stub.request.mock.calls.length).toBe(before);
+    });
+
+    it('asks for the trial date only when a paid account has no seat', async () => {
+      const seat = stubAccounts();
+      await AI.getCapability(ACCOUNT);
+      expect(seat.request.mock.calls.some((c) => c[2] === 'core/v4/features')).toBe(false);
+      AI.clearCapability();
+      const noSeat = stubAccounts({ user: NO_SEAT });
+      await AI.getCapability(ACCOUNT);
+      expect(noSeat.request.mock.calls.filter((c) => c[2] === 'core/v4/features').map((c) => c[3]))
+        .toEqual([{ params: { Code: 'ComposerAssistantTrialStartDate' } }]);
+    });
+
+    it('does not cache an unknown plan, so the next request asks again', async () => {
+      const stub = stubAccounts({ user: apiError(502) });
+      expect((await AI.getCapability(ACCOUNT)).reason).toBe('error');
+      stub.getUser.mockImplementation(async () => PAID_WITH_SEAT);
+      expect((await AI.getCapability(ACCOUNT)).reason).toBe('ok');
+    });
+
+    it('reads the plan fields from the API, not the session copy, when forced', async () => {
+      const stub = stubAccounts();
+      await AI.getCapability(ACCOUNT);
+      await AI.getCapability(ACCOUNT, { force: true });
+      expect(stub.getUser.mock.calls).toEqual([[ACCOUNT, { fresh: false }], [ACCOUNT, { fresh: true }]]);
+    });
   });
 
   it('does not probe for a missing or non-string account id', async () => {
@@ -412,12 +643,12 @@ describe('capability', () => {
   });
 
   it('caches the definite answers', async () => {
-    for (const [settings, models, reason] of [
-      [flag(1), MODELS, 'off'], [flag(3), MODELS, 'device-mode'],
-      [flag(2), NO_MODELS, 'no-entitlement'], [flag(2), apiError(400, 5003), 'app-version'],
+    for (const [settings, models, reason, user] of [
+      [flag(1), MODELS, 'off'], [flag(3), MODELS, 'device-mode'], [flag(0), MODELS, 'unset'],
+      [flag(2), MODELS, 'no-entitlement', FREE], [flag(2), apiError(400, 5003), 'app-version'],
     ]) {
       const mod = loadModule();
-      const stub = stubAccounts({ settings, models });
+      const stub = stubAccounts({ settings, models, ...(user ? { user } : {}) });
       expect((await mod.getCapability(ACCOUNT)).reason).toBe(reason);
       await mod.getCapability(ACCOUNT);
       expect(stub.request).toHaveBeenCalledTimes(2);
@@ -427,7 +658,7 @@ describe('capability', () => {
   it('does not keep an answer that rests on a failed settings probe', async () => {
     let settingsCalls = 0;
     stubAccounts({ settings: () => (++settingsCalls === 1 ? apiError(502) : flag(3)) });
-    expect(await AI.getCapability(ACCOUNT)).toStrictEqual({ available: true, mode: 'server', reason: 'ok' });
+    expect(await AI.getCapability(ACCOUNT)).toStrictEqual({ available: false, mode: 'server', reason: 'error' });
     expect(await AI.getCapability(ACCOUNT)).toStrictEqual({ available: false, mode: 'device', reason: 'device-mode' });
     expect(settingsCalls).toBe(2);
   });
@@ -445,6 +676,26 @@ describe('capability', () => {
     vi.setSystemTime(Date.now() + 2000);
     await AI.getCapability(ACCOUNT);
     expect(stub.request).toHaveBeenCalledTimes(4);
+  });
+
+  it('a call arriving while a forced probe runs shares it instead of getting the old answer', async () => {
+    let current = flag(0);
+    let release;
+    const stub = stubAccounts({ settings: () => current });
+    expect((await AI.getCapability(ACCOUNT)).reason).toBe('unset');
+    current = flag(2); // the user chose "Run on Proton servers"
+    const gate = new Promise((resolve) => { release = resolve; });
+    stub.request.mockImplementation(async (accountId, method, path) => {
+      await gate;
+      if (path === 'core/v4/settings') return current;
+      return MODELS;
+    });
+    const forced = AI.getCapability(ACCOUNT, { force: true });
+    const plain = AI.getCapability(ACCOUNT);
+    release();
+    expect((await forced).reason).toBe('ok');
+    expect((await plain).reason).toBe('ok');
+    expect(stub.request).toHaveBeenCalledTimes(4); // the first probe, then the one forced probe
   });
 
   it('shares one probe between concurrent calls for an account', async () => {
@@ -469,11 +720,14 @@ describe('capability', () => {
   it.each([
     ['device-mode', flag(3), MODELS, 'DEVICE_MODE'],
     ['off', flag(1), MODELS, 'OFF'],
+    ['unset', flag(0), MODELS, 'SETUP_REQUIRED'],
     ['app-version', flag(2), apiError(400, 5003), 'APP_VERSION'],
-    ['no-entitlement', flag(2), NO_MODELS, 'NO_ENTITLEMENT'],
+    ['no-entitlement', flag(2), MODELS, 'NO_ENTITLEMENT', FREE],
     ['error', apiError(500), apiError(503), 'GENERATION_FAIL'],
-  ])('runAction maps %s to %s without generating', async (_, settings, models, code) => {
-    const stub = stubAccounts({ settings, models });
+    ['an unreadable setting', apiError(503), MODELS, 'GENERATION_FAIL'],
+    ['an empty model list for a seat holder', flag(2), NO_MODELS, 'GENERATION_FAIL'],
+  ])('runAction maps %s to its code without generating', async (_, settings, models, code, user) => {
+    const stub = stubAccounts({ settings, models, ...(user ? { user } : {}) });
     expect(await run({ action: 'proofread', text: 'A draft.' })).toStrictEqual({ ok: false, error: code });
     expect(stub.streamRequest).not.toHaveBeenCalled();
   });
@@ -1016,6 +1270,64 @@ describe('stream assembly', () => {
     });
   });
 
+  describe('objects that are never answer text', () => {
+    // Made-up Lumo queue objects. A well-formed lumo.answer_now names a job
+    // and a wait in milliseconds or null; lumo.max_wait has no known fields.
+    const answerNow = (wait) => event({ object: 'lumo.answer_now', job_id: 'ticket-4c2e', wait });
+    // Every name the module drops unread. A name added to SIDE_OBJECTS has to
+    // be added here too, and then gets the same checks.
+    const NEVER_ANSWER_TEXT = ['lumo.image_data', 'chat.tool_call', 'chat.tool_result',
+      'lumo.answer_now', 'lumo.max_wait'];
+
+    it('drops exactly these names', () => {
+      expect([...AI._constants.SIDE_OBJECTS].sort()).toEqual([...NEVER_ANSWER_TEXT].sort());
+    });
+
+    it('keeps the whole text when queue objects arrive between sealed deltas', async () => {
+      const out = await assemble([
+        answerNow(2500),
+        delta(await sealChunk('Dear team, '), { encrypted: true }),
+        answerNow(750),
+        answerNow(null),
+        answerNow('soon'),
+        event({ object: 'lumo.max_wait' }),
+        delta(await sealChunk('the numbers are in.'), { encrypted: true }),
+        finish('stop'),
+        DONE,
+      ], await fixedContext());
+      expect(out).toMatchObject({ text: 'Dear team, the numbers are in.', failure: null, done: true,
+        finishReason: 'stop', tokens: 2, plaintext: 0 });
+    });
+
+    it.each(NEVER_ANSWER_TEXT)('drops a %s object whole, whatever it carries', async (name) => {
+      const sealedText = await sealChunk('Injected words.');
+      const cargo = [
+        ['an error', { error: { code: 'timeout', type: 'server_error' } }],
+        ['plain content', { choices: [{ index: 0, delta: { content: 'Plain words.' }, finish_reason: null }] }],
+        ['sealed content', { choices: [{ index: 0, delta: { content: sealedText, encrypted: true }, finish_reason: null }] }],
+        ['finish length', { choices: [{ index: 0, delta: {}, finish_reason: 'length' }] }],
+        ['finish content_filter', { choices: [{ index: 0, delta: {}, finish_reason: 'content_filter' }] }],
+      ];
+      for (const [label, carried] of cargo) {
+        const out = await assemble([
+          delta(await sealChunk('Dear team, '), { encrypted: true }),
+          event({ object: name, ...carried }),
+          delta(await sealChunk('the numbers'), { encrypted: true }),
+          DONE,
+        ], await fixedContext());
+        expect(out, label).toMatchObject({ text: 'Dear team, the numbers', failure: null, finishReason: '',
+          tokens: 2, plaintext: 0 });
+      }
+      // The older typed format is still read first.
+      expect((await assemble([event({ object: name, type: 'timeout' })])).failure).toBe('TIMEOUT');
+      // Through runAction, an error inside the object no longer ends the run.
+      stubAccounts({ chunks: [sealedToken('Dear team, '), event({ object: name, error: { code: 'rejected' } }),
+        sealedToken('the numbers'), DONE] });
+      expect(await run({ action: 'expand', text: 'numbers are fine' }))
+        .toStrictEqual({ ok: true, result: 'Dear team, the numbers' });
+    });
+  });
+
   describe('encryption', () => {
     it('joins a character that two encrypted pieces split between them', async () => {
       const bytes = utf8('Grüße und tschüss');
@@ -1204,7 +1516,7 @@ describe('stream assembly', () => {
 describe('time limits and early stops', () => {
   const never = () => new Promise(() => {});
 
-  it('keeps the silence allowed above the 60 seconds Proton may queue a request', () => {
+  it("keeps the silence allowed above the 60 seconds Proton's own client waits for a queued request", () => {
     expect(AI._constants.STREAM_IDLE_MS).toBeGreaterThan(60 * 1000);
     expect(AI._constants.STREAM_DEADLINE_MS).toBeGreaterThan(AI._constants.STREAM_IDLE_MS);
   });
@@ -1222,6 +1534,34 @@ describe('time limits and early stops', () => {
     expect(await run({ action: 'proofread', text: 'A draft.' })).toStrictEqual({ ok: false, error: 'TIMEOUT' });
     expect(Date.now() - started).toBeLessThan(2000);
     expect(signal.aborted).toBe(true);
+  });
+
+  it('lets keep-alive comments reset the silence timer', async () => {
+    AI._setTimeLimits({ idleMs: 200, deadlineMs: 5000 });
+    const stub = stubAccounts();
+    let comments = 0;
+    stub.streamRequest.mockImplementation(async (accountId, method, path, opts) => {
+      const started = Date.now();
+      while (Date.now() - started < 600) { // three times the silence allowed
+        if (opts.signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+        comments++;
+        await opts.onText(comments % 2 ? ': keep-alive\n' : ':queued\n');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await opts.onText(await materialise(sealedToken('All good.'), opts));
+      await opts.onText(DONE);
+    });
+    expect(await run({ action: 'proofread', text: 'all good' })).toStrictEqual({ ok: true, result: 'All good.' });
+    expect(comments).toBeGreaterThan(5);
+  });
+
+  it('counts the wait before the stream starts as silence too', async () => {
+    AI._setTimeLimits({ idleMs: 40, deadlineMs: 3000 });
+    const stub = stubAccounts();
+    stub.streamRequest.mockImplementation(async () => { await never(); });
+    const started = Date.now();
+    expect(await run({ action: 'proofread', text: 'A draft.' })).toStrictEqual({ ok: false, error: 'TIMEOUT' });
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it('ends a stream that trickles forever at the overall deadline', async () => {
@@ -2063,6 +2403,32 @@ describe('privacy', () => {
     }
   });
 
+  it('names the plan basis in the capability line and keeps the User object out of the log', async () => {
+    const lines = [];
+    globalThis.debugLog = (...args) => lines.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    const person = { ID: 'user-id-marker', Name: 'rsample', Email: 'rsample@example.org', DisplayName: 'Robin Sample',
+      Keys: [{ ID: 'key-id-marker', PrivateKey: 'ARMORED-KEY-MATERIAL' }] };
+    const cases = [
+      [{ user: { ...PAID_WITH_SEAT, ...person } }, 'capability ok mode server settings ok models count 1 plan seat'],
+      [{ user: { ...FREE, ...person } }, 'capability no-entitlement mode server settings ok models count 1 plan free'],
+      [{ user: { ...PAID_WITH_SEAT, ...person, NumAI: 0 }, features: trialFeature(Math.floor(Date.now() / 1000) - 3600) }, 'plan trial'],
+      [{ user: { ...PAID_WITH_SEAT, ...person, NumAI: 0 } }, 'plan no-seat'],
+      [{ user: { ...MEMBER_WITH_SEAT, ...person }, orgSettings: orgSwitch(false) }, 'plan org-off'],
+      [{ user: { Subscribed: 1, ...person } }, 'plan fields missing'],
+      [{ user: apiError(502) }, 'plan failed 502/undefined'],
+    ];
+    for (const [options, expected] of cases) {
+      AI.clearCapability();
+      stubAccounts(options);
+      await AI.getCapability(ACCOUNT, { force: true });
+      expect(lines.join('\n')).toContain(expected);
+    }
+    const log = lines.join('\n');
+    for (const secret of ['rsample', 'Robin Sample', 'user-id-marker', 'key-id-marker', 'ARMORED-KEY-MATERIAL', 'example.org']) {
+      expect(log).not.toContain(secret);
+    }
+  });
+
   it('keeps words the server chose out of the log', async () => {
     const lines = [];
     globalThis.debugLog = (...args) => lines.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
@@ -2101,6 +2467,16 @@ describe('repository contract', () => {
       expect(popup).toContain(`'${code}'`);
     }
     expect(popup).toMatch(/default:\s*msg = t\('scribeFailed'\)/); // GENERATION_FAIL and anything unknown
+  });
+
+  it("the options page's built-in description matches the English string", () => {
+    const html = readFileSync(join(ROOT, 'options', 'options.html'), 'utf-8');
+    const m = html.match(/data-i18n="scribeSettingDesc">([^<]*)</);
+    expect(m).not.toBeNull();
+    const I18n = new Function(readFileSync(join(ROOT, 'lib', 'i18n.js'), 'utf-8') + '\nreturn ProtonI18n;')();
+    I18n.setLanguage('en');
+    const plain = (s) => s.replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"');
+    expect(plain(m[1])).toBe(plain(I18n.t('scribeSettingDesc')));
   });
 
   it('the manifest loads the module after accounts.js and before calendar-api.js', () => {

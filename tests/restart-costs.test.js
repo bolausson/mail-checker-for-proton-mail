@@ -170,13 +170,15 @@ describe('the unlock path uses it, and fetches ViewMode at most daily', () => {
 });
 
 describe('what the event stream says about the account', () => {
-  let account, saves, invalidated, note;
+  let account, saves, invalidated, cleared, assistant, note;
   beforeEach(() => {
     account = { id: 'acc1', email: 'u@x', viewMode: 0 };
-    saves = 0; invalidated = [];
-    note = new Function('getAccount', '_save', 'invalidateKeys', 'debugLog',
+    saves = 0; invalidated = []; cleared = [];
+    assistant = { clearCapability: (id) => cleared.push(id) };
+    note = new Function('getAccount', '_save', 'invalidateKeys', 'debugLog', 'ProtonAIAssistant',
       lift(ACCOUNTS, 'noteAccountEvents') + '\nreturn noteAccountEvents;')(
-      () => account, async () => { saves++; }, (id) => invalidated.push(id), () => {});
+      () => account, async () => { saves++; }, (id) => invalidated.push(id), () => {},
+      { clearCapability: (id) => assistant.clearCapability(id) });
   });
 
   it('takes a new ViewMode from MailSettings and persists it', async () => {
@@ -196,6 +198,90 @@ describe('what the event stream says about the account', () => {
     expect(await note('acc1', { Refresh: 1 })).toBe(true);
     expect(await note('acc1', { Messages: [] })).toBe(false);
     expect(invalidated).toEqual(['acc1', 'acc1', 'acc1']);
+  });
+
+  // The AI assistant's cached answer rests on the plan fields, the account's
+  // AIAssistantFlags and the organisation's switch.
+  it.each([
+    ['User', { User: {} }, true],
+    ['UserSettings', { UserSettings: { AIAssistantFlags: 2 } }, false],
+    ['Organization', { Organization: {} }, false],
+    ['OrganizationSettings', { OrganizationSettings: { ShowScribeWritingAssistant: false } }, false],
+    ['Refresh', { Refresh: 1 }, true],
+  ])('a %s event makes the AI assistant forget its answer', async (_, event, keys) => {
+    expect(await note('acc1', event)).toBe(keys);
+    expect(cleared).toEqual(['acc1']);
+    expect(invalidated).toEqual(keys ? ['acc1'] : []);
+  });
+
+  it.each([
+    ['Addresses', { Addresses: [] }],
+    ['MailSettings', { MailSettings: { ViewMode: 0 } }],
+    ['Messages', { Messages: [] }],
+  ])('a %s event leaves the AI assistant answer alone', async (_, event) => {
+    await note('acc1', event);
+    expect(cleared).toEqual([]);
+  });
+
+  it('a throwing assistant does not break the event handling', async () => {
+    assistant = { clearCapability: () => { throw new Error('boom'); } };
+    expect(await note('acc1', { User: {} })).toBe(true);
+    expect(invalidated).toEqual(['acc1']);
+  });
+});
+
+describe('the User object for the AI assistant (getUser)', () => {
+  const PLAN = ['Subscribed', 'NumAI', 'NumLumo', 'Role'];
+  let copy, answer, requests, invalidated, getUser;
+  beforeEach(() => {
+    copy = { Subscribed: 1, NumAI: 0, NumLumo: 0, Role: 2, Name: 'x' };
+    answer = { Code: 1000, User: { ...copy } };
+    requests = []; invalidated = [];
+    getUser = new Function('getAccount', '_readBootstrap', 'request', 'invalidateBootstrap', '_PLAN_FIELDS',
+      lift(ACCOUNTS, 'getUser') + '\nreturn getUser;')(
+      (id) => (id === 'acc1' ? { id: 'acc1', uid: 'u1' } : null),
+      async () => (copy ? { userResult: { User: copy }, addrResult: { Addresses: [] } } : null),
+      async (...args) => { requests.push(args); return answer; },
+      async (id) => { invalidated.push(id); },
+      PLAN);
+  });
+
+  it('compares the plan fields the assistant decides on', () => {
+    expect(ACCOUNTS).toContain("const _PLAN_FIELDS = ['Subscribed', 'NumAI', 'NumLumo', 'Role'];");
+  });
+
+  it('answers from the session copy without a request', async () => {
+    expect(await getUser('acc1')).toBe(copy);
+    expect(requests).toEqual([]);
+  });
+
+  it('asks the API when fresh is asked for, and keeps a copy that agrees', async () => {
+    expect(await getUser('acc1', { fresh: true })).toEqual(answer.User);
+    expect(requests).toEqual([['acc1', 'GET', 'core/v4/users']]);
+    expect(invalidated).toEqual([]);
+  });
+
+  it.each(PLAN)('drops the copy when a fresh read disagrees on %s, so no later read falls back to it', async (key) => {
+    answer = { Code: 1000, User: { ...copy, [key]: 9 } };
+    expect((await getUser('acc1', { fresh: true }))[key]).toBe(9);
+    expect(invalidated).toEqual(['acc1']);
+  });
+
+  it('asks the API without a copy, and has nothing to drop', async () => {
+    copy = null;
+    expect(await getUser('acc1')).toEqual(answer.User);
+    expect(requests).toHaveLength(1);
+    expect(invalidated).toEqual([]);
+  });
+
+  it('answers null for a body without a User', async () => {
+    copy = null;
+    answer = { Code: 1000 };
+    expect(await getUser('acc1')).toBeNull();
+  });
+
+  it('rejects for an unknown account', async () => {
+    await expect(getUser('nope')).rejects.toThrow('Account not found');
   });
 });
 

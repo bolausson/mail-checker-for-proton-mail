@@ -380,10 +380,12 @@ const ProtonUrlDetection = (() => {
     return base;
   }
 
-  /** Build a Proton Mail compose URL. */
-  function getComposeUrl(accountId) {
+  /** Build a Proton Mail compose URL: an empty mail, or a clicked mailto: link
+   *  (encoded, as Firefox hands a web handler its %s). */
+  function getComposeUrl(accountId, mailtoUri) {
     const n = _getAccountIndex(accountId);
-    return `https://mail.proton.me/u/${n}/inbox#mailto=mailto:`;
+    const link = /^mailto:/i.test(mailtoUri || '') ? encodeURIComponent(mailtoUri) : 'mailto:';
+    return `https://mail.proton.me/u/${n}/inbox#mailto=${link}`;
   }
 
   return {

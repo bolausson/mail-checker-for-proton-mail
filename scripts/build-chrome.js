@@ -96,10 +96,12 @@ function transformManifest(src) {
   // Firefox-only metadata
   delete mv3.browser_specific_settings;
 
-  // Chrome stable rejects protocol_handlers ("requires dev channel or
-  // newer"). The mailto: handler is Firefox-only for now; on Chrome it
-  // could be re-enabled later via navigator.registerProtocolHandler from
-  // the popup, which needs a user gesture and is out of scope here.
+  // The mailto: handler is Firefox-only. Chrome stable accepts
+  // protocol_handlers since 157 (undocumented), but there a handler needs an
+  // absolute chrome-extension:// template and a web-accessible page, is asked
+  // about again after every extension update, can open Windows' default-apps
+  // settings, and cannot replace a web handler such as Proton's own. Left out
+  // by decision (2026-11-28); popup/mailto.html ships unused in this build.
   delete mv3.protocol_handlers;
 
   // Chrome MV3 minimum: 121 (chrome.* APIs return promises, so the

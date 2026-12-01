@@ -109,6 +109,21 @@ describe('the free tier keeps support and the email cache working', () => {
   });
 });
 
+describe('a clicked mailto: link works for everyone, its compose window is paid', () => {
+  // Free users are sent to Proton Mail's web compose, as before the link had a
+  // page of its own; picking the link up into Mail Checker's compose is Pro,
+  // like compose itself.
+  it('routes the link for free users and keeps the compose pick-up paid', () => {
+    expect(FREE_ALLOWED.has('OPEN_MAILTO')).toBe(true);
+    expect(FREE_ALLOWED.has('TAKE_MAILTO')).toBe(false);
+    // Letting go of the link guard only removes the sender window's own
+    // record: it must work after the Pro plan ended too.
+    expect(FREE_ALLOWED.has('RELEASE_MAILTO_WINDOW')).toBe(true);
+    const src = readFileSync(join(__dirname, '..', 'background', 'background.js'), 'utf-8');
+    for (const type of ['OPEN_MAILTO', 'TAKE_MAILTO', 'RELEASE_MAILTO_WINDOW']) expect(src.includes(`case '${type}'`), type).toBe(true);
+  });
+});
+
 describe('paid features stay paid', () => {
   it('does not leak compose / send', () => {
     for (const type of ['SEND_NEW_MESSAGE', 'SEND_REPLY', 'FORWARD_MESSAGE']) {

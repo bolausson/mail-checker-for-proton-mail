@@ -12,8 +12,21 @@
  * Wire protocol, always through ProtonAccounts (it owns the base URL, the
  * headers and the one-time session refresh on 401):
  *   - capability: GET core/v4/settings, whose UserSettings.AIAssistantFlags
- *                 says off, server or device, and GET ai/v1/models, where a
- *                 non-empty list is taken to mean the account has Scribe
+ *                 says never chosen, off, server or device; GET ai/v1/models,
+ *                 which must answer with a non-empty list; and Proton Mail's
+ *                 own plan rule, read from the User object
+ *                 (ProtonAccounts.getUser): a free account may not generate,
+ *                 a paid member does not see the assistant when the
+ *                 organisation switched it off (GET
+ *                 core/v4/organizations/settings, ShowScribeWritingAssistant;
+ *                 admins are exempt), and a paid account needs an AI or Lumo
+ *                 seat (NumAI or NumLumo) or a Scribe trial started in Proton
+ *                 Mail that has not ended (GET core/v4/features,
+ *                 ComposerAssistantTrialStartDate). Proton's server answers
+ *                 free accounts too, but its web app refuses them before it
+ *                 sends anything, and the extension behaves the same. It
+ *                 never starts a trial and never chooses the setting for the
+ *                 user: an account that never chose is sent to Proton Mail
  *   - generation: POST ai/v1/chat/completions with an OpenAI-style body
  *                 (model, messages, stream) plus a "lumo" block. Every message
  *                 is AES-256-GCM encrypted under a fresh per-request key
@@ -32,7 +45,7 @@
  * arrives.
  *
  * Dependencies (globals, all loaded earlier by the manifest): ProtonAccounts
- * (request, streamRequest), ProtonBinary, openpgp, debugLog, plus the
+ * (request, streamRequest, getUser), ProtonBinary, openpgp, debugLog, plus the
  * platform's crypto, TextEncoder, TextDecoder, Intl, AbortController and
  * timers. Loading the file only defines things; nothing is called until one
  * of the API functions runs.
@@ -43,6 +56,11 @@ const ProtonAIAssistant = (() => {
 
   const SETTINGS_PATH = 'core/v4/settings';
   const MODELS_PATH = 'ai/v1/models';
+  const FEATURES_PATH = 'core/v4/features';
+  const ORG_SETTINGS_PATH = 'core/v4/organizations/settings';
+  const TRIAL_FEATURE = 'ComposerAssistantTrialStartDate'; // unix seconds; 0 = never started
+  const TRIAL_DAYS = 14;                                   // Proton's ASSISTANT_TRIAL_TIME_DAYS, calendar days
+  const ADMIN_ROLE = 2;                                    // Proton's USER_ROLES.ADMIN_ROLE
   const CODE_APP_VERSION = 5003;            // the API refused our x-pm-appversion
   // Proton calls this code BANNED; its Lumo app treats it as a used-up usage
   // allowance, so it is reported the same way as being rate limited.
@@ -53,7 +71,7 @@ const ProtonAIAssistant = (() => {
   const MAX_RECIPIENT_CHARS = 100;
   const MAX_LINE_CHARS = 256 * 1024;        // one line of the answer stream
   const MAX_ANSWER_CHARS = 64 * 1024;       // the decrypted answer; twice a 10,000-character draft fits
-  const STREAM_IDLE_MS = 90 * 1000;         // silence allowed; Proton may queue a request for 60 s
+  const STREAM_IDLE_MS = 90 * 1000;         // silence allowed; Proton's queue gives up after 30 s, its own client after 60 s
   const STREAM_DEADLINE_MS = 4 * 60 * 1000; // the whole generation, however busy the stream is
   const DONE_GRACE_MS = 2000;               // after the end marker, how long the body may take to close
   const MAX_AUTO_RETRY_AFTER_SEC = 10;      // an HTTP 429 asking for a longer wait is not retried
@@ -63,10 +81,12 @@ const ProtonAIAssistant = (() => {
   const TAG_BYTES = 16;
   const WRITE_ACTION = 'writeFullEmail';
 
-  // UserSettings.AIAssistantFlags values that take generation away from
-  // Proton's servers. 0 ("never chosen"), 2 ("Run on Proton servers") and any
-  // value added later leave it there.
+  // UserSettings.AIAssistantFlags (Proton's AI_ASSISTANT_ACCESS): 0 is "never
+  // chosen", which Proton Mail answers with its setup step before any
+  // generation, 1 is off, 2 is "Run on Proton servers", 3 is "Run on device".
+  // A missing flag, 2, and any value added later mean server.
   const MODE_BY_FLAG = new Map([
+    [0, 'unset'],
     [1, 'off'],
     [3, 'device'], // "Run on device": a local model, which this extension never runs
   ]);
@@ -74,12 +94,13 @@ const ProtonAIAssistant = (() => {
   // Capability reasons worth remembering for a while. 'error' is missing on
   // purpose: a passing network fault must not hide the button for the whole
   // cache lifetime, so the next request simply probes again.
-  const CACHEABLE_REASONS = new Set(['ok', 'off', 'device-mode', 'no-entitlement', 'app-version']);
+  const CACHEABLE_REASONS = new Set(['ok', 'off', 'unset', 'device-mode', 'no-entitlement', 'app-version']);
 
   // What runAction reports when the capability check says no.
   const REASON_TO_ERROR = new Map([
     ['device-mode', 'DEVICE_MODE'],
     ['off', 'OFF'],
+    ['unset', 'SETUP_REQUIRED'],
     ['app-version', 'APP_VERSION'],
     ['no-entitlement', 'NO_ENTITLEMENT'],
     ['error', 'GENERATION_FAIL'],
@@ -196,8 +217,9 @@ const ProtonAIAssistant = (() => {
       const body = await ProtonAccounts.request(accountId, 'GET', SETTINGS_PATH);
       return { ok: true, mode: _modeFromSettings(body) };
     } catch (err) {
-      // Fail open: the account's choice is unknown, and server mode is
-      // Proton's own default.
+      // The account's choice is unknown. _decideReason refuses on it (an
+      // account that switched the assistant off, or never chose, must not
+      // have its draft sent because a read failed); the mode is only a label.
       return { ok: false, mode: 'server', status: _numberField(err, 'status'), code: _numberField(err, 'code') };
     }
   }
@@ -211,46 +233,135 @@ const ProtonAIAssistant = (() => {
     }
   }
 
-  /** The ordered decision; the first rule that matches wins. */
-  function _decideReason(settings, models) {
-    if (!models.ok && models.code === CODE_APP_VERSION) return 'app-version';
-    if (settings.mode === 'off') return 'off';
-    if (settings.mode === 'device') return 'device-mode';
-    if (models.ok) return models.count > 0 ? 'ok' : 'no-entitlement';
-    // 403 and 422 are the answers that mean "no Scribe here". Anything else
-    // (network, 5xx, 429, unknown account) says nothing about the
-    // entitlement, so it must not show the upsell.
-    if (models.status === 403 || models.status === 422) return 'no-entitlement';
-    return 'error';
+  /**
+   * Proton Mail's own rule for Scribe, which its web app applies before it
+   * sends anything. Visibility first (WebClients useAssistantFeatureEnabled.ts):
+   * a paid member whose organisation switched the writing assistant off
+   * (OrganizationSettings.ShowScribeWritingAssistant) does not see it, unless
+   * they are an admin; free accounts and admins are not affected. Then
+   * permission (useAssistantSubscriptionStatus.ts and canExpandAssistant in
+   * mail-composer ComposerAssistant.tsx): a free account (User.Subscribed 0)
+   * gets the upsell; a paid one may generate with an AI or Lumo seat
+   * (User.NumAI or NumLumo) or while a trial it started in Proton Mail runs
+   * (14 calendar days from ComposerAssistantTrialStartDate). Proton's web app
+   * can also start that trial; the extension never writes it, so a paid
+   * account without a seat or a running trial is refused here.
+   * fresh reads the User object from the API rather than the session copy.
+   * Resolves to { ok, entitled, hidden?, basis } or { ok: false, ... }; never
+   * rejects.
+   */
+  async function _probePlan(accountId, fresh) {
+    let user;
+    try {
+      user = await ProtonAccounts.getUser(accountId, { fresh: fresh === true });
+    } catch (err) {
+      return { ok: false, status: _numberField(err, 'status'), code: _numberField(err, 'code') };
+    }
+    const num = (key) => (user && typeof user[key] === 'number' ? user[key] : null);
+    const subscribed = num('Subscribed');
+    const numAI = num('NumAI');
+    const numLumo = num('NumLumo');
+    // A missing field is an unknown, not a zero: no answer is cached for it.
+    if (subscribed === null || numAI === null || numLumo === null) return { ok: false, missing: true };
+    if (!subscribed) return { ok: true, entitled: false, basis: 'free' };
+    if (num('Role') !== ADMIN_ROLE && await _orgHidesAssistant(accountId)) {
+      return { ok: true, entitled: false, hidden: true, basis: 'org-off' };
+    }
+    if (numAI > 0 || numLumo > 0) return { ok: true, entitled: true, basis: 'seat' };
+    try {
+      const body = await ProtonAccounts.request(accountId, 'GET', FEATURES_PATH, { params: { Code: TRIAL_FEATURE } });
+      const features = body && Array.isArray(body.Features) ? body.Features : [];
+      const feature = features.find((f) => f && f.Code === TRIAL_FEATURE);
+      const start = feature && typeof feature.Value === 'number' ? feature.Value : 0;
+      const running = start > 0 && Date.now() < _trialEnd(start);
+      return { ok: true, entitled: running, basis: running ? 'trial' : 'no-seat' };
+    } catch (err) {
+      return { ok: false, status: _numberField(err, 'status'), code: _numberField(err, 'code') };
+    }
   }
 
-  /** Both probes side by side; resolves to { value, keep }. */
-  async function _probeCapability(accountId) {
-    // Both probes always run: even with the setting at off or device, a 5003
-    // from the models call has to win, so its answer is needed.
-    const [settings, models] = await Promise.all([_probeSettings(accountId), _probeModels(accountId)]);
-    const value = _capability(settings.mode, _decideReason(settings, models));
+  /** The trial's end in ms: 14 calendar days in local time, as date-fns addDays counts them in Proton's client. */
+  function _trialEnd(startSeconds) {
+    const end = new Date(startSeconds * 1000);
+    end.setDate(end.getDate() + TRIAL_DAYS);
+    return end.getTime();
+  }
+
+  /**
+   * Whether the account's organisation switched the writing assistant off for
+   * its members. Proton's client merges the answer over defaults in which it
+   * is on, and uses those defaults when the request fails (organization/api.ts),
+   * so only a present, falsy value counts as off.
+   */
+  async function _orgHidesAssistant(accountId) {
+    try {
+      const body = await ProtonAccounts.request(accountId, 'GET', ORG_SETTINGS_PATH);
+      return !!body && body.ShowScribeWritingAssistant !== undefined && !body.ShowScribeWritingAssistant;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
+   * The ordered decision; the first rule that matches wins. It follows the
+   * check Proton Mail makes before a generation (canExpandAssistant in
+   * mail-composer ComposerAssistant.tsx): the assistant hidden (switched off
+   * by the account, or by its organisation for members), then the upsell for
+   * an account whose plan does not include it, then the setup step for an
+   * account that never chose how it runs, then "Run on device". (Proton
+   * Mail's composer button shows a paid account its setup step before the
+   * upsell; the extension answers with the plan first, which is the answer
+   * that step would end in.) Anything unknown (the setting, the plan, the
+   * model list) refuses without a verdict: 'error', never cached.
+   */
+  function _decideReason(settings, models, plan) {
+    if (!models.ok && models.code === CODE_APP_VERSION) return 'app-version';
+    if (!settings.ok) return 'error';
+    if (settings.mode === 'off') return 'off';
+    // An unknown plan says nothing either way: no upsell, nothing cached.
+    if (!plan || !plan.ok) return 'error';
+    if (plan.hidden) return 'off';
+    if (!plan.entitled) return 'no-entitlement';
+    if (settings.mode === 'unset') return 'unset';
+    if (settings.mode === 'device') return 'device-mode';
+    // The plan rule has already allowed this account, so an empty list or a
+    // refused one says nothing about the plan: no upsell, nothing cached.
+    return models.ok && models.count > 0 ? 'ok' : 'error';
+  }
+
+  /** The three probes side by side; resolves to { value, keep }. fresh: see _probePlan. */
+  async function _probeCapability(accountId, fresh) {
+    // All three always run side by side. Even with the setting at off or
+    // device, a 5003 from the models call has to win, so its answer is needed;
+    // the plan probe runs alongside rather than after, to keep one round trip.
+    const [settings, models, plan] = await Promise.all([
+      _probeSettings(accountId), _probeModels(accountId), _probePlan(accountId, fresh),
+    ]);
+    const value = _capability(settings.mode, _decideReason(settings, models, plan));
     _log('capability', value.reason, 'mode', value.mode,
       'settings', settings.ok ? 'ok' : `failed ${settings.status}/${settings.code}`,
-      'models', models.ok ? `count ${models.count}` : `failed ${models.status}/${models.code}`);
-    // Only an answer that rests on a setting we could read is remembered. A
-    // failed settings probe means server mode by assumption, and an
-    // assumption must not keep drafts flowing to Proton for ten minutes
-    // when the user has switched the assistant off or to the device.
+      'models', models.ok ? `count ${models.count}` : `failed ${models.status}/${models.code}`,
+      'plan', plan.ok ? plan.basis : (plan.missing ? 'fields missing' : `failed ${plan.status}/${plan.code}`));
+    // Only an answer that rests on a setting we could read is remembered
+    // (a failed read already gives 'error', which is never kept).
     return { value, keep: settings.ok && CACHEABLE_REASONS.has(value.reason) };
   }
 
   /**
-   * The capability, from the cache when allowed. force skips the cache;
-   * maxAgeMs refuses a cached answer stored longer ago than that, even if it
-   * has not expired. Concurrent callers share one probe.
+   * The capability, from the cache when allowed. force skips the cache and
+   * the session copy of the plan fields; maxAgeMs refuses a cached answer
+   * stored longer ago than that, even if it has not expired. Concurrent
+   * callers share one probe.
    */
   async function _capabilityFor(accountId, force, maxAgeMs) {
     if (typeof accountId !== 'string' || !accountId) return _capability('server', 'error');
     if (force) {
       // Anything already in flight started before the caller asked for a
-      // fresh answer, so it must not overwrite the result of this probe.
+      // fresh answer, so it must not overwrite the result of this probe. The
+      // old answer goes too: a caller arriving meanwhile shares this probe
+      // instead of being served what the force is replacing.
       _bumpGeneration(accountId);
+      _capCache.delete(accountId);
     } else {
       const hit = _capCache.get(accountId);
       const now = Date.now();
@@ -261,7 +372,7 @@ const ProtonAIAssistant = (() => {
     }
 
     const stamp = _capStamp(accountId);
-    const probe = _probeCapability(accountId).then(({ value, keep }) => {
+    const probe = _probeCapability(accountId, force).then(({ value, keep }) => {
       if (keep && _capStamp(accountId) === stamp) {
         const now = Date.now();
         _capCache.set(accountId, { value, storedAt: now, expiresAt: now + CAPABILITY_TTL_MS });
@@ -279,7 +390,8 @@ const ProtonAIAssistant = (() => {
   /**
    * Can this account use the assistant? Resolves to { available, mode, reason }
    * and never rejects. Definite answers are cached for CAPABILITY_TTL_MS;
-   * options.force skips the cache, and concurrent calls share one probe.
+   * options.force asks everything again (the popup does when a locked button
+   * is clicked), and concurrent calls share one probe.
    */
   async function getCapability(accountId, options) {
     try {
@@ -640,9 +752,14 @@ const ProtonAIAssistant = (() => {
   // Typed objects of the older stream format. They are still understood.
   const LEGACY_TYPES = new Set(['token_data', 'queued', 'ingesting', 'done', 'harmful', 'rejected',
     'timeout', 'error', 'tool-error', 'usage', 'model', 'image_data', 'server_tool_call', 'server_tool_result']);
-  // Image and server-tool traffic. A request without tools gets none of it,
-  // and none of it is answer text.
-  const SIDE_OBJECTS = new Set(['lumo.image_data', 'chat.tool_call', 'chat.tool_result']);
+  // Objects that are never answer text: image and server-tool traffic, which
+  // a request without tools never gets, and Lumo's lumo.answer_now and
+  // lumo.max_wait. Each is dropped by name, so an error, choices or a finish
+  // reason inside one count for nothing; a type of the older format is still
+  // read first (see interpret()). Proton's own parser never reads them as
+  // chunks either.
+  const SIDE_OBJECTS = new Set(['lumo.image_data', 'chat.tool_call', 'chat.tool_result',
+    'lumo.answer_now', 'lumo.max_wait']);
 
   /** The popup result for a code word of the generation service. */
   function _resultForServiceCode(word) {
@@ -739,9 +856,10 @@ const ProtonAIAssistant = (() => {
      * One parsed stream object as a step: { content, encrypted } for answer
      * text, { fail } for a terminal signal, { done } for the end event of the
      * older format, or null for an object that carries nothing for us. A step
-     * may also name the finish reason as a log-safe word in `finish`. The
-     * older typed objects are recognised first, then image and tool traffic,
-     * and everything else is read as an OpenAI-style chunk.
+     * may also name the finish reason as a log-safe word in `finish`. An
+     * object of the older typed format is read by its type first, even when
+     * it also names one of SIDE_OBJECTS; an object named in SIDE_OBJECTS is
+     * dropped unread; everything else is read as an OpenAI-style chunk.
      */
     interpret(event) {
       if (typeof event.type === 'string' && LEGACY_TYPES.has(event.type)) return _legacyStep(event);
@@ -1812,6 +1930,7 @@ const ProtonAIAssistant = (() => {
       LUMO_PUBLIC_KEY,
       CHAT_PATH: ChatCompletions.path,
       CHAT_MODEL: ChatCompletions.model,
+      SIDE_OBJECTS: Object.freeze([...SIDE_OBJECTS]),
     }),
     _buildTurns: (opts) => _buildTurns(_normaliseInput(opts)),
     _promptSize,

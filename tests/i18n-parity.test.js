@@ -97,6 +97,17 @@ describe('license strings', () => {
     expect(offenders).toEqual([]);
   });
 
+  // Proton's session limit depends on the plan, so the message names no number
+  // of devices or sessions (and no plan) in any language.
+  it('sessionLimitReached exists everywhere and states no number in any locale', () => {
+    const offenders = [];
+    for (const loc of Object.keys(strings)) {
+      const text = strings[loc].sessionLimitReached;
+      if (typeof text !== 'string' || !text || /\d/.test(text)) offenders.push(loc + ': ' + text);
+    }
+    expect(offenders).toEqual([]);
+  });
+
   // The options and popup tests stub t() to answer the key itself, and the
   // parity checks above only compare locales with English. A key missing from
   // English AND every locale passed all of that, while users saw the raw key.

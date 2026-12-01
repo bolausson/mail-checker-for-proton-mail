@@ -104,6 +104,10 @@
   }
 
   let _selectedMsg = null;
+  // Counts every openPreview. A message can be opened again before its first
+  // open settled (Next and back, or Escape and a click): the message ID alone
+  // cannot tell that open's late answers from the current one's.
+  let _openSeq = 0;
   // The open message once the popup has marked it read: it leaves the unread
   // list, but the preview stays on it (_syncPreviewWithList checks this
   // before closing).
@@ -131,14 +135,18 @@
     browser.storage.onChanged.addListener((c, area) => {
       if (area === 'local' && c.debugLogging) dbg = !!c.debugLogging.newValue;
     });
+    // Objects go through lib/log-safe.js's JSON, which replaces the value of
+    // every secret-named key; the background cleans the whole line again.
     const fmt = (a) => typeof a === 'string' ? a
       : a instanceof Error ? (a.stack || (a.name + ': ' + a.message))
+      : typeof ProtonLogSafe !== 'undefined' ? ProtonLogSafe.json(a)
       : (() => { try { return JSON.stringify(a); } catch (_) { return String(a); } })();
     const send = (level, args) => {
       if (!dbg || cap) return;
       cap = true;
       try {
-        const msg = args.map(fmt).join(' ').replace(/\s+/g, ' ').slice(0, 1500);
+        // Only cut: the background cleans the line before it is stored.
+        const msg = args.map(fmt).join(' ').slice(0, 4096);
         browser.runtime.sendMessage({ type: 'DIAG_CAPTURE', level, msg }).catch(() => {});
       } catch (_) { /* never break the popup */ }
       cap = false;
@@ -175,6 +183,25 @@
   const CONV_REMOVE_ACTIONS = ['SNOOZE'];
   let _draftDebounce = null;
   let _restoringDraft = false; // guard to avoid re-saving during restore
+  // Which mail the open editor holds. Files and Drive links parked by the
+  // picker carry it, so a pick-up takes only what was picked for this mail
+  // (not for one whose draft was replaced meanwhile). Set by the first save
+  // of a new compose or reply, restored with its draft, cleared with it.
+  let _draftId = '';
+  // This window was opened for a clicked mail link (?mailto=<token>, which
+  // _openMailtoCompose swaps for link=1 once taken, so a reload still knows).
+  // It exists for one mail, the link's or the draft the user kept instead,
+  // and closes once that is done (_linkWindowDone).
+  let _linkWindow = (() => {
+    const p = new URLSearchParams(location.search);
+    return p.get('standalone') === '1' && p.get('link') === '1';
+  })();
+  function _ensureDraftId() {
+    if (!_draftId) {
+      _draftId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    return _draftId;
+  }
 
   // Public pricing / info page: opened from "Upgrade" entry points so the
   // user sees the plan comparison before hitting the payment page.
@@ -283,6 +310,8 @@
   // debuggable.
   function _localizeError(err) {
     if (err === 'PREMIUM_REQUIRED') return ProtonI18n.t('premiumRequired');
+    // Proton's session limit (Code 10406): our own words, never Proton's text.
+    if (err === 'SESSION_LIMIT_REACHED') return ProtonI18n.t('sessionLimitReached');
     return err;
   }
 
@@ -326,7 +355,7 @@
   }
 
   /**
-   * Show a transient upgrade prompt. Currently reuses the undo-toast styling.
+   * Show a transient upgrade prompt (its own .upgrade-toast styling in popup.css).
    * Keeps the user in the popup; clicking "Upgrade" opens Paddle checkout in a new tab.
    */
   function showUpgradePrompt(_featureKey) {
@@ -2517,8 +2546,11 @@
             _closeAllMenus();
           });
         } else {
-          item.addEventListener('click', (ev) => {
+          item.addEventListener('click', async (ev) => {
             ev.stopPropagation();
+            // Moving the open message away leaves its reply: asked first, as
+            // Archive does, and declining keeps both where they are.
+            if (_selectedMsg && _selectedMsg.ID === msg.ID && !await closePreview()) return;
             if (_settings.autoMarkReadOnMoveToFolder) doAction('MARK_READ', [msg.ID], accountId);
             doAction('MOVE_TO_FOLDER', [msg.ID], accountId, { folderId: entry.ID });
             showToast(ProtonI18n.t('movedTo', entry.Name));
@@ -2573,19 +2605,23 @@
   }
 
   for (const opt of document.querySelectorAll('.snooze-option')) {
-    opt.addEventListener('click', (e) => {
+    opt.addEventListener('click', async (e) => {
       e.stopPropagation();
       const hours = parseInt(opt.dataset.hours, 10);
-      const snoozeUntil = Math.floor(Date.now() / 1000) + (hours * 3600);
       snoozeMenu.classList.add('hidden');
-      if (_snoozeTargetConversationIds && _snoozeTargetAccountId) {
-        doAction('SNOOZE', null, _snoozeTargetAccountId, {
-          conversationIds: _snoozeTargetConversationIds, snoozeUntil,
-        });
-        showToast(ProtonI18n.t('snoozed'));
-        _snoozeTargetConversationIds = null;
-        _snoozeTargetAccountId = null;
-      }
+      // Taken first: a click on the discard question below reaches the
+      // document's click handler, which clears them.
+      const conversationIds = _snoozeTargetConversationIds;
+      const accountId = _snoozeTargetAccountId;
+      _snoozeTargetConversationIds = null;
+      _snoozeTargetAccountId = null;
+      if (!conversationIds || !accountId) return;
+      // Snoozing the open message leaves its reply: asked first, as Archive
+      // does, and declining keeps both where they are.
+      if (_selectedMsg && conversationIds.includes(_selectedMsg.ConversationID) && !await closePreview()) return;
+      const snoozeUntil = Math.floor(Date.now() / 1000) + (hours * 3600);
+      doAction('SNOOZE', null, accountId, { conversationIds, snoozeUntil });
+      showToast(ProtonI18n.t('snoozed'));
     });
   }
 
@@ -2667,10 +2703,24 @@
     // Switching to another message wipes the reply editor a few lines below, so
     // this is an exit from the reply just as much as closing the preview is.
     if (!await _confirmLeavingReply(opts && opts.force)) return;
+    if (!(opts && opts.force)) {
+      if (_replyEditorOpen) _leftReply();
+      // A link window that showed a message and opens another lets go, as
+      // when it leaves a reply (its reply was hidden first: Reply clicked
+      // off). While it shows nothing it is still taking its mail.
+      else if (_selectedMsg && composePanel.classList.contains('hidden')) _linkWindowDone();
+    }
     // Pickers and the AI panel (cancelling its request) belong to the reply
     // being left. A click elsewhere closes them already; j/k and Enter do not.
     if (typeof PopupEditorToolbar !== 'undefined') PopupEditorToolbar.closeAllPopups();
     _selectedMsg = msg;
+    const openSeq = ++_openSeq;
+    // Another message, another mail: a reply written here gets its own draft
+    // id (_restoreDraft sets the restored one's id after this). Not under an
+    // open compose (a pop-out's deep link under a restored one, Enter on a
+    // compose button): the id is the compose's, which closeCompose clears the
+    // slot by, and no reply can be written while the compose covers it.
+    if (composePanel.classList.contains('hidden')) _draftId = '';
     // readWhileOpen: reopened (draft, pop-out) after this popup marked it
     // read, so it is not in the unread list and must not close for that.
     _readWhileOpenId = opts && opts.readWhileOpen ? msg.ID : null;
@@ -2679,7 +2729,10 @@
     _replyMode = 'reply';
     _replyEditorOpen = false;
     _replyBaseline = '';
+    _replyRecipientsBaseline = '';
     _updateReplyModeUI();
+    // Greyed out until this message can be answered (fetchAndShowBody).
+    _setReplyActionsEnabled(false);
 
     document.querySelectorAll('.message-item').forEach(el => el.classList.remove('selected'));
     const selected = document.querySelector(`.message-item[data-message-id="${msg.ID}"]`);
@@ -2740,6 +2793,9 @@
     chipReplyBcc.clearChips();
     replyCcBccRows.classList.add('hidden');
     replyPicker.clear();
+    // This message's own addresses arrive with its From (_populateReplyFrom);
+    // until then reply-all must not filter with the last message's list.
+    _replyAddresses = [];
     _wantReplyFrom('');
     replyFromRow.classList.add('hidden');
     previewPanel.classList.remove('hidden');
@@ -2748,7 +2804,7 @@
 
     _updateNavButtons();
 
-    await fetchAndShowBody(msg.ID, msg._accountId);
+    await fetchAndShowBody(msg.ID, msg._accountId, openSeq);
 
     // Auto-mark-as-read on preview
     if (_settings.autoMarkReadOnPreview && msg.Unread === 1) {
@@ -2757,13 +2813,25 @@
     }
   }
 
-  async function fetchAndShowBody(messageId, accountId) {
+  async function fetchAndShowBody(messageId, accountId, openSeq) {
+    // Still the open this load belongs to: the same message, the preview not
+    // closed, and the message not opened again since (openPreview counts).
+    const current = () => !!_selectedMsg && _selectedMsg.ID === messageId && openSeq === _openSeq;
     _setHTML(previewBody, '<div class="spinner"></div>');
+    // This account's own addresses, asked for alongside the message: they pick
+    // the reply's From and are what reply-all drops, and Reply, Reply all and
+    // Forward wait for them. A failure only means no list (_populateReplyFrom).
+    const addressesPending = Promise.resolve()
+      .then(() => browser.runtime.sendMessage({ type: 'GET_ADDRESSES', accountId }));
+    addressesPending.catch(() => {});
 
     try {
       const result = await browser.runtime.sendMessage({
         type: 'GET_MESSAGE', messageId, accountId,
       });
+      // Another message opened, this one again, or the preview closed while
+      // this one loaded: its answer must not land on the open shown now.
+      if (!current()) return;
 
       if (result.error) {
         previewBody.textContent = ProtonI18n.t('couldNotLoadMessage', result.error);
@@ -2801,8 +2869,15 @@
       // Populate action buttons
       _renderPreviewActions(fullMsg, accountId);
 
-      // Populate "From" address selector
-      _populateReplyFrom(fullMsg, accountId);
+      // Populate "From" address selector. Its list also picks the From and is
+      // what reply-all drops the user's own addresses with, so Reply, Reply
+      // all and Forward come back once it has settled (loaded, refused or
+      // failed), and only while this message is still the open one. Not
+      // awaited: the preview, and marking it read, do not wait. Attached here,
+      // so a failure while drawing the body below does not lock replies out.
+      _populateReplyFrom(fullMsg, accountId, addressesPending, current).then(() => {
+        if (current()) _setReplyActionsEnabled(true);
+      });
 
       // Render attachment list
       _renderAttachmentList(fullMsg, accountId);
@@ -2817,7 +2892,8 @@
 
       _setHTML(previewBody, '<span class="encrypted-notice">' + ProtonI18n.t('messageEncrypted') + '</span>');
     } catch (err) {
-      previewBody.textContent = ProtonI18n.t('failedToLoadPreview');
+      // A late failure of an open left behind must not land either.
+      if (current()) previewBody.textContent = ProtonI18n.t('failedToLoadPreview');
     }
   }
 
@@ -3175,18 +3251,24 @@
     return out.join('\r\n');
   }
 
-  // The account's own addresses, cached by _populateReplyFrom. Used to strip
-  // ourselves out of reply-all recipients (incl. +alias variants).
+  // The open message's account's own addresses: set by _populateReplyFrom,
+  // emptied by openPreview. Used to strip ourselves out of reply-all
+  // recipients (incl. +alias variants).
   let _replyAddresses = [];
 
-  /** True if `addr` is one of our own addresses (exact or +alias of a base). */
+  /** True if `addr` is one of our own addresses (exact or +alias of a base).
+   *  The account's own address (account.email, normally its primary one)
+   *  always counts, so reply-all still drops it and its +aliases when the
+   *  list was refused or failed, as the invitation card does. */
   function _isOwnAddress(addr) {
     const a = (addr || '').toLowerCase();
     if (!a) return false;
     const [local, domain] = a.split('@');
     const base = (local || '').split('+')[0];
-    return (_replyAddresses || []).some(my => {
-      const [myLocal, myDomain] = (my.Email || '').toLowerCase().split('@');
+    const own = (_replyAddresses || []).map(my => my.Email)
+      .concat((_selectedMsg && _selectedMsg._accountEmail) || []);
+    return own.some(email => {
+      const [myLocal, myDomain] = (email || '').toLowerCase().split('@');
       return myDomain === domain && (myLocal === local || myLocal === base);
     });
   }
@@ -3735,12 +3817,14 @@
   replyFromSelect.addEventListener('change', () => { _replyFromWant = ''; });
   replyAliasInput.addEventListener('input', () => { _replyFromWant = ''; });
 
-  async function _populateReplyFrom(msg, accountId) {
+  /** pending: the GET_ADDRESSES answer fetchAndShowBody already asked for. */
+  async function _populateReplyFrom(msg, accountId, pending, isCurrent) {
     replyPicker.clear();
     try {
-      const addresses = await browser.runtime.sendMessage({ type: 'GET_ADDRESSES', accountId });
-      // Another message opened while these loaded: its own fill sets the From.
-      if (!_selectedMsg || _selectedMsg.ID !== msg.ID) return;
+      const addresses = await (pending || browser.runtime.sendMessage({ type: 'GET_ADDRESSES', accountId }));
+      // Another message opened while these loaded, or this one again
+      // (isCurrent, from fetchAndShowBody): its own fill sets the From.
+      if (isCurrent ? !isCurrent() : (!_selectedMsg || _selectedMsg.ID !== msg.ID)) return;
       if (!Array.isArray(addresses) || addresses.length === 0) {
         replyFromRow.classList.add('hidden');
         return;
@@ -3796,7 +3880,9 @@
       replyFromRow.classList.toggle('hidden', !(addresses.length > 1 || plusAlias
         || (isPremium() && addresses.some(ProtonSenderAlias.canCarry))));
     } catch (e) {
-      if (_selectedMsg && _selectedMsg.ID === msg.ID) replyFromRow.classList.add('hidden');
+      // The same open check as above: a superseded open's failure must not
+      // hide the From of the message opened again.
+      if (isCurrent ? isCurrent() : (_selectedMsg && _selectedMsg.ID === msg.ID)) replyFromRow.classList.add('hidden');
     }
   }
 
@@ -4342,8 +4428,34 @@
     });
   }
 
+  /**
+   * The user left the open reply (answered Discard, or had typed nothing):
+   * closing the preview, filing its message away, opening another message.
+   * Its stored draft goes with it, when the one draft slot holds this reply:
+   * _draftId is set by the reply's first save or by its restore, and a reply
+   * left before its first save never took the slot from an older draft. Left,
+   * it used to stay stored and come back at the next popup open. In a window
+   * opened for a link, that mail is done (_linkWindowDone).
+   */
+  function _leftReply() {
+    if (_draftId && composePanel.classList.contains('hidden')) _clearDraft(_draftId);
+    _linkWindowDone();
+  }
+
   async function closePreview(opts) {
-    if (!await _confirmLeavingReply(opts && opts.force)) return false;
+    const forced = !!(opts && opts.force);
+    if (!await _confirmLeavingReply(forced)) return false;
+    // Not when forced: a draft being restored, a dead session, a poll that
+    // finds the message gone, or a send that cleared the draft itself.
+    if (!forced && _replyEditorOpen) _leftReply();
+    // A link window that stops showing a message. Closed by force (the
+    // message gone from the list, a sign-in) while its kept reply is open or
+    // still being restored, the reply stays stored, so it says so; otherwise
+    // the reply was hidden first (Reply clicked off). While it shows nothing
+    // it is still taking its mail.
+    else if (_linkWindow && _selectedMsg && composePanel.classList.contains('hidden')) {
+      if (forced && (_replyEditorOpen || _restoringDraft)) _keptDraftNotShown(); else _linkWindowDone();
+    }
     // Dismiss any colour/emoji picker portaled to <body>, else it orphans.
     if (typeof PopupEditorToolbar !== 'undefined') PopupEditorToolbar.closeAllPopups();
     _selectedMsg = null;
@@ -4363,6 +4475,7 @@
     // prompt again on the next unrelated close.
     _replyEditorOpen = false;
     _replyBaseline = '';
+    _replyRecipientsBaseline = '';
     return true;
   }
 
@@ -4370,6 +4483,7 @@
    *  restored draft counts, since its body will not match any baseline. */
   function _replyHasUnsentContent() {
     if (!_replyEditorOpen) return false;
+    if (_replyRecipientsNow() !== _replyRecipientsBaseline) return true;
     if (_replyAttachments.length > 0) return true;
     if (replySendOpts) {
       const v = replySendOpts.getValues();
@@ -4383,9 +4497,11 @@
     // Compose has always asked before dropping a draft; the reply editor threw
     // the work away silently.
     // closePreview() does the asking now, for every exit rather than this one.
-    // Prompting here too asked twice. It returns false when the user declines,
-    // so the stored draft is only dropped once the close actually happened.
-    if (await closePreview()) _clearDraft();
+    // Prompting here too asked twice. It returns false when the user declines.
+    // A reply left there drops its stored draft (_leftReply); a draft that is
+    // not this reply's (one kept for later) stays. In a window opened for a
+    // link, closing the preview ends its mail too.
+    if (await closePreview()) _linkWindowDone();
   });
 
   // --- Draft persistence across popup close/reopen ---
@@ -4507,9 +4623,8 @@
       draft.type = 'reply';
       draft.selectedMsgId = _selectedMsg.ID;
       draft.selectedMsgAccountId = _selectedMsg._accountId;
-      // Marked read while open, so a reopened popup will not find it in the
-      // unread list: _restoreDraft fetches it instead of dropping the reply.
-      if (_readWhileOpenId === _selectedMsg.ID) draft.selectedMsgRead = true;
+      // A message that has left the unread list by then (marked read here
+      // or elsewhere, or moved) is fetched by _restoreDraft.
       draft.replyMode = _replyMode;
       draft.replyText = replyText.value;
       draft.replyBody = _draftReplyBody();
@@ -4549,6 +4664,7 @@
     // Stamped so a reopened popup can say when the draft it is showing was
     // stored, rather than starting blank until the next save.
     draft.savedAt = Date.now();
+    draft.id = _ensureDraftId();
     browser.runtime.sendMessage({ type: 'SAVE_DRAFT', draft })
       .then((res) => _noteDraftSave(!res || res.success !== false, res && res.error))
       .catch((err) => _noteDraftSave(false, err && err.message));
@@ -4641,13 +4757,23 @@
     });
   }
 
-  function _clearDraft() {
+  /**
+   * The open mail is done with: forget its id, and empty the draft slot.
+   * `onlyId`: only while the slot still holds that mail (the background
+   * checks), since another popup window may have stored a newer draft in the
+   * one slot meanwhile; '' for a mail that was never stored, which leaves the
+   * slot alone. Without it, the slot is emptied whatever it holds (a draft
+   * that failed to restore).
+   */
+  function _clearDraft(onlyId) {
+    _draftId = '';
     _clearSavedAt();
     clearTimeout(_draftDebounce);
+    if (onlyId === '') return;
     // Route through the background's draft chain (not a direct storage
     // remove) so a still-in-flight debounced SAVE_DRAFT cannot land after
     // the clear and resurrect a sent/discarded draft on disk.
-    browser.runtime.sendMessage({ type: 'SAVE_DRAFT', draft: null }).catch(() => {});
+    browser.runtime.sendMessage({ type: 'SAVE_DRAFT', draft: null, onlyId }).catch(() => {});
   }
 
   /**
@@ -4687,20 +4813,29 @@
   }
 
   // Pick up files saved by the filepicker.html tab (stored encrypted; the
-  // background decrypts and removes them in one step)
-  async function _pickUpPendingAttachments() {
+  // background decrypts and removes them in one step). `strict` for the mail
+  // of a link, which a web page addressed, and for a reloaded link window
+  // (loadState): it takes only what was picked for it, nothing stored before
+  // draft ids either.
+  async function _pickUpPendingAttachments(strict = false) {
     try {
       // Check BEFORE taking, exactly as _pickUpPendingDriveLinks does. TAKE
       // removes the files from storage, so the popup then holds the only copy;
       // with no editor open they were pushed into a hidden compose panel and
-      // lost. That happens for real: the paperclip closes the popup, and if the
-      // replied-to message leaves the polled set while the picker tab is open,
-      // the draft cannot be restored and neither editor comes back. Leaving
-      // them parked means the next popup open still finds them.
+      // lost. That happens for real: the paperclip closes the popup, and a
+      // reply whose message cannot be fetched when the popup reopens
+      // (offline) is not restored, so neither editor comes back. Left
+      // parked, they come with that reply once it can be shown (_draftId).
+      // Picked for a mail that is gone (its draft replaced or discarded, or
+      // the message it answered deleted), they are dropped at the next
+      // pick-up, as that mail was.
       const isReplyMode = _replyEditorOpen && _selectedMsg;
       const composeOpen = !composePanel.classList.contains('hidden');
       if (!isReplyMode && !composeOpen) return;
-      const pending = await browser.runtime.sendMessage({ type: 'TAKE_PENDING_ATTACHMENTS' });
+      // An editor with no id yet: nothing can have been picked for it, and the
+      // TAKE would drop what was picked for the mail still stored.
+      if (!_draftId) return;
+      const pending = await browser.runtime.sendMessage({ type: 'TAKE_PENDING_ATTACHMENTS', draftId: _draftId, strict });
       if (!pending || !Array.isArray(pending) || pending.length === 0) return;
       const targetArray = isReplyMode ? _replyAttachments : _composeAttachments;
       // "Image attachments" from Settings, which until now was stored, synced
@@ -4734,14 +4869,17 @@
   // Insert finished Drive share links (from the picker-tab upload) into the
   // open editor. Links are only TAKEN from storage when an editor is open.
   // Otherwise they stay parked (encrypted) for the next popup open, since
-  // taking them is destructive.
-  async function _pickUpPendingDriveLinks() {
+  // taking them is destructive. Like the files, only those made for the open
+  // mail (_draftId; `strict` as there); one made for a mail that is gone is
+  // dropped here, its share staying in the user's Proton Drive.
+  async function _pickUpPendingDriveLinks(strict = false) {
     const isReplyMode = _replyEditorOpen && _selectedMsg;
     const composeOpen = !composePanel.classList.contains('hidden');
     if (!isReplyMode && !composeOpen) return;
+    if (!_draftId) return; // as for the files
     let links = null;
     try {
-      links = await browser.runtime.sendMessage({ type: 'TAKE_PENDING_DRIVE_LINKS' });
+      links = await browser.runtime.sendMessage({ type: 'TAKE_PENDING_DRIVE_LINKS', draftId: _draftId, strict });
     } catch (_) { return; }
     if (!links || !Array.isArray(links) || links.length === 0) return;
 
@@ -4792,30 +4930,42 @@
   }
 
   /**
-   * A message this popup marked read while it was open has left the unread
-   * list, so a reopened popup (draft restore) or a popped-out window cannot
-   * find it there. Ask the background for it instead. Null when it cannot
-   * be fetched.
+   * A message that is not in the unread list (marked read here or elsewhere,
+   * or moved), so a reopened popup (draft restore) or a popped-out window
+   * cannot find it there: ask the background for it instead. `gone` when it
+   * no longer exists (Proton says so, or its account was removed); no
+   * message and not gone when it cannot be fetched now (offline).
+   * @returns {Promise<{message: object|null, gone: boolean}>}
    */
-  async function _fetchReadMessage(messageId, accountId) {
-    if (!messageId || !accountId) return null;
+  async function _fetchMessage(messageId, accountId) {
+    if (!messageId || !accountId) return { message: null, gone: true };
     try {
       const res = await browser.runtime.sendMessage({ type: 'GET_MESSAGE', messageId, accountId });
-      const m = res && !res.error && res.message;
-      if (!m || m.ID !== messageId) return null;
+      if (res && res.error) return { message: null, gone: res.gone === true };
+      const m = res && res.message;
+      if (!m || m.ID !== messageId) return { message: null, gone: false };
       // Metadata only: openPreview fetches the body, as for a listed message.
       // The two fields the background adds to listed ones are added here.
       const acc = ((_savedState && _savedState.accounts) || []).find(a => a.id === accountId);
       const msg = { ...m, _accountId: accountId, _accountEmail: acc ? acc.email : '' };
       delete msg.Body;
       delete msg.DecryptedBody;
-      return msg;
+      return { message: msg, gone: false };
     } catch (_) {
-      return null;
+      return { message: null, gone: false };
     }
   }
 
+  /** _fetchMessage's message, or null. */
+  async function _fetchReadMessage(messageId, accountId) {
+    return (await _fetchMessage(messageId, accountId)).message;
+  }
+
   async function _restoreDraft() {
+    // To tell whether the user opened something, or a link window let go,
+    // while the draft or its message loaded.
+    const seq = _openSeq;
+    const wasLinkWindow = _linkWindow;
     let draft;
     try {
       draft = await browser.runtime.sendMessage({ type: 'GET_DRAFT' });
@@ -4831,6 +4981,9 @@
         const accounts = _savedState && _savedState.accounts;
         if (!accounts || accounts.length === 0) return false;
         openCompose(draft.composeAccountId);
+        // Its id, or a new one for a draft stored before draft ids: the slot
+        // then holds this mail, which _leftReply and the pick-ups go by.
+        _draftId = draft.id || _ensureDraftId();
         _composeSenderWant = draft.composeSender || '';
         // Wait for accounts dropdown to populate
         await new Promise(r => setTimeout(r, 150));
@@ -4870,21 +5023,39 @@
         const listed = (_savedState && _savedState.messages) || [];
         let msg = listed.find(
           m => m.ID === draft.selectedMsgId && m._accountId === draft.selectedMsgAccountId);
-        const readWhileOpen = !msg && !!draft.selectedMsgRead;
-        if (readWhileOpen) {
-          // Not in the unread list because it was read: a message that
-          // cannot be fetched now (offline, or gone) keeps its draft.
-          msg = await _fetchReadMessage(draft.selectedMsgId, draft.selectedMsgAccountId);
+        // Not in the unread list: read (here or elsewhere) or moved. Fetched,
+        // the reply comes back with its message, and with the files and
+        // Drive links picked for it (_draftId). Only a message that is gone
+        // takes its draft with it; one that cannot be fetched now (offline)
+        // keeps it for later.
+        const unlisted = !msg;
+        if (unlisted) {
+          const got = await _fetchMessage(draft.selectedMsgId, draft.selectedMsgAccountId);
+          if (got.gone) {
+            _clearDraft(draft.id || undefined);
+            return false;
+          }
+          msg = got.message;
           if (!msg) return false;
         }
-        if (!msg) {
-          if (listed.length === 0) return false;
-          _clearDraft();
-          return false;
-        }
-        await openPreview(msg, { force: true, readWhileOpen });
+        // Opened something meanwhile (a message, a compose), or a link window
+        // let go: what the user chose stays, and so does the stored reply, for
+        // the next open.
+        if (_selectedMsg || _openSeq !== seq || (wasLinkWindow && !_linkWindow)
+          || !composePanel.classList.contains('hidden')) return false;
+        // Not listed, so the next list update must not close it (as for a
+        // message marked read while open).
+        await openPreview(msg, { force: true, readWhileOpen: unlisted });
+        // Left while its body loaded (another message, the inbox, or a list
+        // update that closed it), a compose opened over it, or a link window
+        // that let go meanwhile and shows it again (Escape and a click on it,
+        // Previous and Next): the reply stays stored for the next open rather
+        // than land on whatever is shown now.
+        if (_selectedMsg !== msg || (wasLinkWindow && !_linkWindow)
+          || !composePanel.classList.contains('hidden')) return false;
         _replyMode = draft.replyMode || 'reply';
         _replyEditorOpen = true;
+        _draftId = draft.id || _ensureDraftId();
         _updateReplyModeUI();
         replyText.value = draft.replyText || '';
         _showSavedAt(draft.savedAt);
@@ -4925,6 +5096,105 @@
       _restoringDraft = false;
     }
     return false;
+  }
+
+  /**
+   * A mailto: link clicked in Firefox (popup/mailto.html, OPEN_MAILTO) opened
+   * this window with ?mailto=<token>. Take the link's fields once and open
+   * compose with them; nothing is sent until the user sends. The one draft
+   * slot (compose or reply) is only replaced when the user says so. Kept, the
+   * draft is restored here, or, when it cannot be shown right now (a reply
+   * whose message cannot be fetched offline), left stored as it is, and the
+   * window, with nothing to show, says so and closes; only a draft that is
+   * gone (its message deleted) gives way to the link, unless the user opened
+   * a compose meanwhile, which is the window's mail then. Files and Drive links
+   * parked for another mail stay out of the link's mail: it gets a draft id
+   * of its own (_draftId), and its pick-ups are strict (nothing stored before
+   * draft ids either). A kept draft picks up as in the toolbar popup.
+   * @returns {Promise<string>} 'link' when compose was filled from the link,
+   *   'draft' when the user kept the draft, '' when there was no link
+   */
+  async function _openMailtoCompose() {
+    const params = new URLSearchParams(location.search);
+    const token = params.get('mailto');
+    if (!token) return '';
+    // Once only: a reload or a restored window must not apply the link again.
+    params.delete('mailto');
+    window.history.replaceState(null, '', location.pathname + '?' + params.toString());
+    let job = null;
+    try { job = await browser.runtime.sendMessage({ type: 'TAKE_MAILTO', token }); } catch (_) { job = null; }
+    const mail = job && job.mail;
+    // Nothing to take (expired, refused because the Pro plan ended since the
+    // click, or no answer): an ordinary window, which lets go of the guard.
+    if (!mail) {
+      browser.runtime.sendMessage({ type: 'RELEASE_MAILTO_WINDOW' }).catch(() => {});
+      return '';
+    }
+    // From here the window holds one mail and closes when it is done.
+    if (IS_STANDALONE) {
+      _linkWindow = true;
+      params.set('link', '1');
+      window.history.replaceState(null, '', location.pathname + '?' + params.toString());
+    }
+    let draft = null;
+    try { draft = await browser.runtime.sendMessage({ type: 'GET_DRAFT' }); } catch (_) { draft = null; }
+    if (draft && draft.type) {
+      const replace = await ProtonDialog.confirm(ProtonI18n.t('mailtoReplaceDraft'), {
+        confirmLabel: ProtonI18n.t('mailtoReplaceDraftOk'),
+        cancelLabel: ProtonI18n.t('mailtoKeepDraft'),
+      });
+      if (!replace) {
+        if (await _restoreDraft()) return 'draft';
+        // Not shown, but still stored (kept for later, as when offline): it
+        // stays, and so does the user's choice.
+        if (await _draftStillStored()) {
+          // Kept for the next open. With nothing else to show, the window says
+          // so and closes. Left while it loaded (Escape, the X), it let go
+          // already. A message opened meanwhile: it lets go and stays on it,
+          // with no toast. A compose opened meanwhile is the window's mail now,
+          // which ends it when it closes.
+          if (_linkWindow && composePanel.classList.contains('hidden')) {
+            if (_selectedMsg) _linkWindowDone(); else _keptDraftNotShown();
+          }
+          return 'draft';
+        }
+        // Gone, found out after the user opened a compose meanwhile: that
+        // compose is the window's mail now, and the link does not overwrite it.
+        if (!composePanel.classList.contains('hidden')) return 'draft';
+      }
+    }
+    openCompose(job.accountId);
+    for (const address of mail.to || []) chipTo.addChip(address);
+    for (const address of mail.cc || []) chipCc.addChip(address);
+    for (const address of mail.bcc || []) chipBcc.addChip(address);
+    if ((mail.cc || []).length || (mail.bcc || []).length) composeCcBccRows.classList.remove('hidden');
+    composeSubject.value = mail.subject || '';
+    if (mail.body) _setHTML(composeBody, _plainToHtml(mail.body));
+    // Stored at once: the toolbar popup, or a window for a later link, then
+    // finds it and asks before it is replaced.
+    _saveDraft();
+    // Addressed already: on to the subject, or the text when it has one.
+    if (chipTo.getChips().length) (composeSubject.value ? composeBody : composeSubject).focus();
+    return 'link';
+  }
+
+  /** Whether a draft is in the slot. Unsure (no answer): yes, so it is kept. */
+  async function _draftStillStored() {
+    try {
+      const d = await browser.runtime.sendMessage({ type: 'GET_DRAFT' });
+      return !!(d && d.type);
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /** A link window whose kept draft cannot be shown now (a reply whose message
+   *  cannot be fetched, offline): nothing for it to show, so it says so, for
+   *  as long as the toast takes to read, and closes. */
+  function _keptDraftNotShown() {
+    const text = ProtonI18n.t('mailtoDraftKeptLater');
+    showToast(text);
+    _linkWindowDone(_toastDurationMs(text));
   }
 
   /**
@@ -5029,6 +5299,14 @@
   // The reply editor's contents as _prefillReplyBody left them, so backing out
   // can tell "user typed nothing" from "user typed above the quote".
   let _replyBaseline = '';
+  // The recipients as the editor filled them in (none for a forward), so
+  // addresses typed or removed count as work too. '' after a restore: the
+  // restored recipients are the user's own.
+  let _replyRecipientsBaseline = '';
+  function _replyRecipientsNow() {
+    return JSON.stringify([chipForwardTo, chipReplyCc, chipReplyBcc]
+      .map((c) => [c.getChips().map((x) => x.address), (c.getPending() || '').trim()]));
+  }
 
   // Reply area is drag-resizable (grab the handle at its top edge). Height is
   // clamped to keep both the message preview and the reply usable, and is
@@ -5098,6 +5376,18 @@
     }
   });
 
+  /**
+   * Reply, Reply all and Forward, greyed out from the moment a message opens
+   * (openPreview) until it can be answered (fetchAndShowBody): the full
+   * message, its body, and the account's own addresses, which pick the From
+   * and are what reply-all drops. Proton's message header does the same. A
+   * disabled button gets no click, so the pre-fill in _handleReplyModeClick
+   * cannot run early.
+   */
+  function _setReplyActionsEnabled(on) {
+    for (const btn of [btnReplyMode, btnReplyAllMode, btnForwardMode]) btn.disabled = !on;
+  }
+
   function _updateReplyModeUI() {
     btnReplyMode.classList.toggle('active', _replyMode === 'reply' && _replyEditorOpen);
     btnReplyAllMode.classList.toggle('active', _replyMode === 'replyAll' && _replyEditorOpen);
@@ -5120,6 +5410,9 @@
   }
 
   function _handleReplyModeClick(mode) {
+    // A send is running: a new mode would change what it reads after its
+    // awaits (the recipients, the replied flag, the toast).
+    if (previewReply.classList.contains('reply-sending')) return;
     _scheduleDraftSave();
     const wasOpen = _replyEditorOpen;
     const prevMode = _replyMode;
@@ -5133,7 +5426,11 @@
     if (_replyEditorOpen) {
       const isQuote = (m) => m === 'reply' || m === 'replyAll';
       // Recipients refresh on a fresh open or any mode switch.
-      if (!wasOpen || prevMode !== _replyMode) _prefillReplyRecipients();
+      if (!wasOpen || prevMode !== _replyMode) {
+        _prefillReplyRecipients();
+        // Each fill, also reply to reply-all, which keeps the body's baseline.
+        _replyRecipientsBaseline = _replyRecipientsNow();
+      }
       // The body (quoted original) is (re)built only on a fresh open or when
       // crossing the forward<->reply boundary. Switching reply<->reply-all
       // keeps whatever the user has already typed. (Draft restore uses
@@ -5320,11 +5617,18 @@
       if (replyDriveShare) replyDriveShare.reset();
       _replyAttachments = [];
       _renderReplyAttachments();
-      _clearDraft();
-      // The editor was just emptied, so that is the new baseline. Left stale,
-      // the next close compares an empty body against the old quote, concludes
-      // there is unsent work, and offers to discard a reply already sent.
-      _replyBaseline = replyHtml ? replyBody.innerHTML : replyText.value;
+      _clearDraft(_draftId);
+      // Sent, the reply editor ends; the message stays open. Left open and
+      // empty, it was stored again as a reply when the popup closed (the
+      // pagehide save), came back with the message at the next open, and
+      // made a mail link ask about an "unsent draft" that was this sent one.
+      _replyEditorOpen = false;
+      _replyBaseline = '';
+      _updateReplyModeUI();
+      // A link window that showed the reply kept instead of the link's mail:
+      // that mail is done, and the window closes although the message is
+      // still open in it.
+      _linkWindowDone(1500, true);
 
       // Auto-mark-as-read on reply
       if (_replyMode !== 'forward' && _settings.autoMarkReadOnReply && _selectedMsg && _selectedMsg.Unread === 1) {
@@ -5722,6 +6026,7 @@
 
   function openCompose(accountId) {
     _composeAccountId = accountId;
+    _draftId = ''; // a new mail; _restoreDraft sets the restored one's id after this
     chipTo.clearChips();
     chipCc.clearChips();
     chipBcc.clearChips();
@@ -5800,7 +6105,44 @@
     if (attContainer) { attContainer.textContent = ''; attContainer.classList.add('hidden'); }
     if (composeSendOpts) composeSendOpts.reset();
     if (composeDriveShare) composeDriveShare.reset();
-    _clearDraft();
+    _clearDraft(_draftId);
+    _linkWindowDone();
+  }
+
+  /**
+   * A window opened for a mail link (_linkWindow) exists for one mail: the
+   * link's, or the draft the user kept instead. Once that mail is sent or
+   * discarded, filed away with its message, or the kept draft cannot be
+   * shown here, the window lets go of the link guard at once, so the next
+   * link opens a compose window again (background RELEASE_MAILTO_WINDOW), and
+   * closes after `delay` (the toast). Not while an Undo is still on offer
+   * (Archive, Trash), and not when it shows something else by then (another
+   * message, a compose, the accounts): the user is using it as a mail window,
+   * which it now is. `always`: closes in any case (a reply sent there, with
+   * its message still open). Any other window stays.
+   */
+  function _linkWindowDone(delay = 1500, always = false) {
+    if (!_linkWindow) return;
+    _linkWindow = false;
+    // An ordinary window from here on, also after a reload (F5).
+    try {
+      const p = new URLSearchParams(location.search);
+      p.delete('link');
+      window.history.replaceState(null, '', location.pathname + '?' + p.toString());
+    } catch (_) { /* only a reload reads it */ }
+    browser.runtime.sendMessage({ type: 'RELEASE_MAILTO_WINDOW' }).catch(() => {});
+    const close = () => {
+      if (_undoCallback) { setTimeout(close, 500); return; }
+      if (!always && _windowInUse()) return;
+      window.close();
+    };
+    setTimeout(close, delay);
+  }
+
+  /** Whether the window shows something the user opened: a message, a
+   *  compose, or the accounts view. */
+  function _windowInUse() {
+    return !!_selectedMsg || !composePanel.classList.contains('hidden') || !stateAccounts.classList.contains('hidden');
   }
 
   btnCloseCompose.addEventListener('click', async () => {
@@ -5871,7 +6213,9 @@
     showToast(ProtonI18n.t('drivePreparing'));
     let res = null;
     try {
-      res = await browser.runtime.sendMessage({ type: 'DRIVE_START_UPLOAD', accountId, options });
+      res = await browser.runtime.sendMessage({
+        type: 'DRIVE_START_UPLOAD', accountId, options: { ...options, draftId: _ensureDraftId() },
+      });
     } catch (_) { /* handled below */ }
     if (!res || res.error || !res.uploadId) {
       const error = res && res.error;
@@ -6051,7 +6395,7 @@
   // the popup reopens it picks up any attachments from storage.
   function _openFilePicker() {
     _saveDraft();
-    browser.tabs.create({ url: browser.runtime.getURL('popup/filepicker.html') });
+    browser.tabs.create({ url: browser.runtime.getURL('popup/filepicker.html') + '?draft=' + _ensureDraftId() });
     window.close();
   }
   document.getElementById('btn-compose-attach').addEventListener('click', _openFilePicker);
@@ -7071,21 +7415,47 @@
     try {
       const state = await browser.runtime.sendMessage({ type: 'GET_STATE' });
       _reconcile(state);
+      let fromLink = '';
+      // A window opened for a link, also once reloaded (link=1). Read before
+      // anything can end it: _linkWindowDone takes the mark away.
+      let inLinkWindow = _linkWindow;
       try {
-        await _restoreDraft();
-        await _pickUpPendingAttachments();
-        await _pickUpPendingDriveLinks();
+        fromLink = await _openMailtoCompose();
+        inLinkWindow = _linkWindow || (!!fromLink && IS_STANDALONE);
+        if (!fromLink) {
+          const shown = await _restoreDraft();
+          // A reloaded link window with nothing to show: its kept draft cannot
+          // be shown now, or its mail was sent or discarded just before.
+          // A message opened meanwhile: it lets go and stays on it; a compose
+          // opened meanwhile is the window's mail now.
+          if (!shown && _linkWindow && composePanel.classList.contains('hidden')) {
+            if (!_selectedMsg && await _draftStillStored()) _keptDraftNotShown();
+            else _linkWindowDone();
+          }
+        }
+        // Each takes only what was picked for the open mail (_draftId). The
+        // link's own mail, which a web page addressed, takes nothing stored
+        // before draft ids either, nor does a reloaded link window, which
+        // cannot tell the link's mail from a draft kept there. A draft the
+        // user kept at the link picks up as in the toolbar popup.
+        const strict = fromLink === 'link' || (!fromLink && inLinkWindow);
+        await _pickUpPendingAttachments(strict);
+        await _pickUpPendingDriveLinks(strict);
         await _maybeOpenDeepLinkedMessage();
       } catch (e) {
         console.warn('[Draft] Restore failed:', e);
         _clearDraft();
         closeCompose();
       }
-      try {
-        await _restoreAccountDraft();
-      } catch (e) {
-        console.warn('[AccountDraft] Restore failed:', e);
-        _clearAccountDraft();
+      // Not in a window opened for a link, also once reloaded: the
+      // add-account form would take the focus from its mail.
+      if (!inLinkWindow) {
+        try {
+          await _restoreAccountDraft();
+        } catch (e) {
+          console.warn('[AccountDraft] Restore failed:', e);
+          _clearAccountDraft();
+        }
       }
     } catch (err) {
       if (retries > 0 && err.message && err.message.includes('Receiving end does not exist')) {
@@ -7294,10 +7664,10 @@
         break;
       }
 
-      case 'Escape': // Close preview
+      case 'Escape': // Close preview, as its X does
         if (previewOpen) {
           e.preventDefault();
-          await closePreview();
+          if (await closePreview()) _linkWindowDone();
         }
         break;
 

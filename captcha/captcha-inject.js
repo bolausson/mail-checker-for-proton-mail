@@ -158,8 +158,16 @@
           status.className = 'success';
           closeAndReopen();
         } else if (result && result.error) {
-          status.textContent = 'Login failed: ' + result.error;
           status.className = 'error';
+          if (result.errorText) {
+            // A message of ours the background has already translated (this
+            // page has no translations of its own), for a refusal no new
+            // attempt can change: the background has dropped the sign-in, so
+            // the puzzle is not offered again.
+            status.textContent = result.errorText;
+            return;
+          }
+          status.textContent = 'Login failed: ' + result.error;
           if (iframe) {
             iframe.style.opacity = '1';
             iframe.style.pointerEvents = 'auto';

@@ -45,6 +45,133 @@
     }
   }
 
+  // --- mailto: links ------------------------------------------------------
+  // Firefox opens popup/mailto.html for a clicked mailto: link (manifest
+  // protocol_handlers); the page asks here where the link goes (OPEN_MAILTO).
+  // After a browser start the window only takes its link once the first
+  // fetch is in, which can take a while: hence ten minutes.
+  const MAILTO_JOB_TTL_MS = 10 * 60 * 1000;
+  const MAILTO_JOB_PREFIX = 'mailtoJob:';
+  const MAILTO_WINDOW_KEY = 'mailtoWindow';
+
+  /** Where a clicked mailto: link opens: Mail Checker's compose window for a
+   *  Pro user whose compose setting is "in the popup", who has an account that
+   *  is signed in, with no sign-in step waiting (a new popup window would show
+   *  that step, not the mail), and for a link clicked outside a private window
+   *  (the compose window and its draft would leave private browsing);
+   *  otherwise Proton Mail's web compose in the slot of that account (or of
+   *  the first one), as the compose button does. */
+  function _mailtoRoute(accounts, premium, composeMode, signingIn, privateTab) {
+    const all = Array.isArray(accounts) ? accounts : [];
+    const usable = all.filter((a) => a && a.id && !a.authError);
+    if (premium && composeMode === 'popup' && usable.length && !signingIn && !privateTab) {
+      return { route: 'compose', accountId: usable[0].id };
+    }
+    const first = usable[0] || all.find((a) => a && a.id) || null;
+    return { route: 'web', accountId: first ? first.id : null };
+  }
+
+  /** The compose window opened for an earlier link, while it is still open. */
+  async function _mailtoWindowOpen() {
+    try {
+      const got = await browser.storage.session.get(MAILTO_WINDOW_KEY);
+      const id = got && got[MAILTO_WINDOW_KEY];
+      if (typeof id !== 'number') return false;
+      try {
+        await browser.windows.get(id);
+        return true;
+      } catch (_) {
+        await browser.storage.session.remove(MAILTO_WINDOW_KEY); // closed
+        return false;
+      }
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** OPEN_MAILTO: route a clicked link. For the compose window the parsed
+   *  fields wait in session storage (memory only, never on disk) under a
+   *  random token, which the window takes once (_takeMailto). The link itself
+   *  is never logged. One link at a time (_openMailtoInTurn): two arriving
+   *  together must not both see no window open and open one each. */
+  async function _openMailto(uri, privateTab) {
+    const link = String(uri || '');
+    const mail = ProtonMailto.parse(link);
+    const settings = await getSettings();
+    const signingIn = ProtonAccounts.hasPending2FA() || ProtonAccounts.hasPendingMailboxPassword();
+    const r = _mailtoRoute(ProtonAccounts.getAccounts(), ProtonPremium.isPremium(), settings.composeMode,
+      signingIn, privateTab);
+    // One window for links at a time. Its draft is the one draft slot, which
+    // a second window would overwrite, and a page that opens a link each time
+    // it is shown again would get a new window on every pass. While it is
+    // open, a further link opens in Proton Mail on the web.
+    if (mail && r.route === 'compose' && !(await _mailtoWindowOpen())) {
+      const token = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        (b) => b.toString(16).padStart(2, '0')).join('');
+      await _sweepMailtoJobs();
+      await browser.storage.session.set({ [MAILTO_JOB_PREFIX + token]: { mail, accountId: r.accountId, at: Date.now() } });
+      // The size of the pop-out the preview opens.
+      const width = Math.max(settings.popupWidth || 420, 680) + 16;
+      const height = Math.max(settings.popupHeight || 540, 720) + 40;
+      const win = await browser.windows.create({
+        url: browser.runtime.getURL('popup/popup.html') + '?standalone=1&mailto=' + token,
+        type: 'popup', width, height,
+      });
+      if (win && typeof win.id === 'number') await browser.storage.session.set({ [MAILTO_WINDOW_KEY]: win.id });
+      return { route: 'compose' };
+    }
+    return { route: 'web', url: ProtonAccounts.getComposeUrl(r.accountId, mail ? link : '') };
+  }
+
+  let _mailtoTurn = Promise.resolve();
+  function _openMailtoInTurn(uri, privateTab) {
+    const run = _mailtoTurn.then(() => _openMailto(uri, privateTab));
+    _mailtoTurn = run.catch(() => {});
+    return run;
+  }
+
+  /** Drop links nobody picked up in time (a window that never opened). */
+  async function _sweepMailtoJobs() {
+    try {
+      const all = await browser.storage.session.get(null);
+      const stale = Object.keys(all || {}).filter((k) => k.startsWith(MAILTO_JOB_PREFIX)
+        && !(all[k] && Date.now() - all[k].at <= MAILTO_JOB_TTL_MS));
+      if (stale.length) await browser.storage.session.remove(stale);
+    } catch (_) { /* best effort */ }
+  }
+
+  /** TAKE_MAILTO: the compose window's pick-up, once, within ten minutes. A
+   *  window that gets nothing (its link expired) holds no link's mail and
+   *  stays an ordinary window, so it lets go of the link guard. */
+  async function _takeMailto(token, sender) {
+    if (!/^[0-9a-f]{32}$/.test(String(token || ''))) {
+      await _releaseMailtoWindow(sender);
+      return null;
+    }
+    const key = MAILTO_JOB_PREFIX + token;
+    const got = await browser.storage.session.get(key);
+    await browser.storage.session.remove(key);
+    const job = got && got[key];
+    if (!job || !(Date.now() - job.at <= MAILTO_JOB_TTL_MS)) {
+      await _releaseMailtoWindow(sender);
+      return null;
+    }
+    return { mail: job.mail, accountId: job.accountId };
+  }
+
+  /** The link window `sender` is in holds its mail no longer (done with it,
+   *  or its link expired): the next link may open a compose window again,
+   *  also while this one is still closing or stays open on something else.
+   *  Only the window the guard names can let it go (RELEASE_MAILTO_WINDOW). */
+  async function _releaseMailtoWindow(sender) {
+    const id = sender && sender.tab && sender.tab.windowId;
+    if (typeof id !== 'number') return;
+    try {
+      const got = await browser.storage.session.get(MAILTO_WINDOW_KEY);
+      if (got && got[MAILTO_WINDOW_KEY] === id) await browser.storage.session.remove(MAILTO_WINDOW_KEY);
+    } catch (_) { /* best effort: closing the window lets it go too */ }
+  }
+
   // Drop any persisted Add-account form draft after the login finishes.
   // The popup persists the typed username (never the password) so it
   // survives popup-closes during Bitwarden copy-paste; once the account
@@ -52,6 +179,64 @@
   // back into the Accounts view.
   function _clearPopupAccountDraft() {
     browser.storage.local.remove('popupAccountDraft').catch(() => {});
+  }
+  // A sign-in error can carry Proton's display text, which can be HTML with a
+  // link that holds a token (Code 10406). The console, and on Chrome the
+  // extension's error list, gets a cleaned copy plus the code and HTTP status
+  // that identify the refusal.
+  function _signInErrorForLog(err) {
+    try {
+      if (typeof ProtonLogSafe !== 'undefined') return ProtonLogSafe.errorLine(err);
+    } catch (_) { /* logging must never break sign-in */ }
+    const code = err && err.code !== undefined ? ' code=' + err.code : '';
+    const status = err && err.status !== undefined ? ' status=' + err.status : '';
+    return code + status;
+  }
+  /** A text of ours in the language the user chose. The background itself
+   *  keeps the language it runs in, so nothing else it shows changes. */
+  async function _userText(key) {
+    let lang = 'en';
+    try { lang = (await getSettings()).language || 'en'; } catch (_) { /* English */ }
+    const before = ProtonI18n.getLanguage();
+    ProtonI18n.setLanguage(lang);
+    try { return ProtonI18n.t(key); } finally { ProtonI18n.setLanguage(before); }
+  }
+  /** Proton's session limit: mapped by auth.js and accounts.js, or a 10406
+   *  from a data call that neither maps (re-signing in an existing account). */
+  function _isSessionLimit(err) {
+    return !!err && (err.message === 'SESSION_LIMIT_REACHED' || err.code === 10406);
+  }
+  /** The reply for a failed sign-in step. Proton's session limit and our Pro
+   *  check also get our own text, ready to show: the CAPTCHA and security-key
+   *  pages run on account.proton.me without our translations and show
+   *  errorText as it is. It ends the attempt on both: the CAPTCHA page does
+   *  not offer the puzzle again (the user closes the tab), the security-key
+   *  page offers only Close, and the pending sign-in is dropped (_tryLogin,
+   *  _fido2ErrorReply). The session-limit text tells the user to sign in
+   *  again; the Pro check's says the feature needs Pro. The popup translates
+   *  the code itself (_localizeError). Proton's text never travels on for a
+   *  session limit. */
+  async function _signInErrorReply(err) {
+    if (_isSessionLimit(err)) return { error: 'SESSION_LIMIT_REACHED', errorText: await _userText('sessionLimitReached') };
+    const error = err && err.message;
+    if (error === 'PREMIUM_REQUIRED') return { error, errorText: await _userText('premiumRequired') };
+    return { error };
+  }
+  /** The security-key page's reply for a failed sign-in. After Proton's
+   *  session limit or our Pro check the page offers only Close, which reopens
+   *  the popup, so the pending sign-in goes too, password included, as
+   *  _tryLogin drops a CAPTCHA one. A session limit at the 2FA step itself
+   *  (auth/v4/2fa, salts, users) still holds the pending 2FA, and the popup
+   *  would ask for the key of a sign-in nothing can finish; after our Pro
+   *  check, or a 10406 once the key was accepted, submitFIDO2 has cleared it
+   *  already and only the password is left. Any other failure keeps it all
+   *  for the page's Try again. */
+  async function _fido2ErrorReply(err) {
+    if (_isSessionLimit(err) || (err && err.message === 'PREMIUM_REQUIRED')) {
+      _setPendingLogin(null);
+      ProtonAccounts.cancelPendingAuth();
+    }
+    return _signInErrorReply(err);
   }
   // Clean up any stale DNR rules from a prior SW instance that crashed
   // mid-login. No-op on Firefox.
@@ -385,8 +570,13 @@
           verificationMethods: methods,
         };
       }
-      console.error('[ProtonMailChecker] Add account failed:', err.message);
-      return { error: err.message };
+      console.error('[ProtonMailChecker] Add account failed:', _signInErrorForLog(err));
+      // Retrying this sign-in cannot help (the user has to sign out elsewhere,
+      // or the account is not on Pro), and the session-limit message sends
+      // them to Proton's settings on account.proton.me, where an armed CAPTCHA
+      // override would still strip the page's security headers.
+      if (_isSessionLimit(err) || err.message === 'PREMIUM_REQUIRED') _setPendingLogin(null);
+      return _signInErrorReply(err);
     }
   }
 
@@ -475,6 +665,11 @@
     // State queries / lifecycle
     'GET_STATE', 'REFRESH', 'GET_ACCOUNTS', 'GET_PENDING_2FA',
     'GET_MAIL_URL', 'GET_COMPOSE_URL',
+    // A clicked mailto: link: free users get Proton web compose (TAKE_MAILTO,
+    // the compose window's pick-up, is Pro like compose itself). A link window
+    // letting go of the link guard only removes its own window's record, so
+    // it works after the Pro plan ended too.
+    'OPEN_MAILTO', 'RELEASE_MAILTO_WINDOW',
     'GET_ACCOUNT_MAPPING', 'SET_ACCOUNT_MAPPING', 'RESCAN_ACCOUNT_MAPPING',
     'GET_ACCOUNT_SETTINGS_EXPORT', 'IMPORT_ACCOUNT_SETTINGS',
     'SETTINGS_CHANGED',
@@ -606,7 +801,7 @@
       // exported diagnostic log shows the popup side of an issue too.
       case 'DIAG_CAPTURE':
         if (message.level && message.msg && typeof ProtonDiag !== 'undefined' && ProtonDiag.capture) {
-          try { ProtonDiag.capture(String(message.level), String(message.msg).slice(0, 1500), 'popup'); }
+          try { ProtonDiag.capture(String(message.level), String(message.msg).slice(0, 4096), 'popup'); }
           catch (_) { /* diagnostics must never break the app */ }
         }
         return false;
@@ -720,8 +915,8 @@
               await _finishLoginFlow();
               sendResponse({ success: true, accountId: result });
             } catch (err) {
-              console.error('[ProtonMailChecker] FIDO2 auth failed:', err.message);
-              sendResponse({ error: err.message });
+              console.error('[ProtonMailChecker] FIDO2 auth failed:', _signInErrorForLog(err));
+              sendResponse(await _fido2ErrorReply(err));
             }
           })();
           return true;
@@ -740,8 +935,8 @@
               await _finishLoginFlow();
               sendResponse({ success: true, accountId: result });
             } catch (err) {
-              console.error('[ProtonMailChecker] 2FA failed:', err.message);
-              sendResponse({ error: err.message });
+              console.error('[ProtonMailChecker] 2FA failed:', _signInErrorForLog(err));
+              sendResponse(await _signInErrorReply(err));
             }
           })();
           return true;
@@ -756,8 +951,8 @@
               await _finishLoginFlow();
               sendResponse({ success: true, accountId });
             } catch (err) {
-              console.error('[ProtonMailChecker] Mailbox password auth failed:', err.message);
-              sendResponse({ error: err.message });
+              console.error('[ProtonMailChecker] Mailbox password auth failed:', _signInErrorForLog(err));
+              sendResponse(await _signInErrorReply(err));
             }
           })();
           return true;
@@ -852,6 +1047,22 @@
         sendResponse(ProtonAccounts.getComposeUrl(message.accountId));
         return false;
 
+      case 'OPEN_MAILTO':
+        _openMailtoInTurn(message.uri, !!(sender && sender.tab && sender.tab.incognito)).then(sendResponse, (err) => {
+          // A cleaned error line only; the link itself is never logged.
+          console.error('[ProtonMailChecker] mailto link not opened:', _signInErrorForLog(err));
+          sendResponse({ route: 'web', url: ProtonAccounts.getComposeUrl(null, '') });
+        });
+        return true;
+
+      case 'TAKE_MAILTO':
+        _takeMailto(message.token, sender).then(sendResponse, () => sendResponse(null));
+        return true;
+
+      case 'RELEASE_MAILTO_WINDOW':
+        _releaseMailtoWindow(sender).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
+        return true;
+
       case 'GET_ACCOUNT_MAPPING':
         sendResponse(ProtonAccounts.getAccountMapping());
         return false;
@@ -882,7 +1093,7 @@
       case 'SAVE_DRAFT':
         _enqueueDraftWork(async () => {
           if (!message.draft) {
-            await browser.storage.local.remove('popupDraft');
+            await _dropStoredDraft(message.onlyId);
           } else {
             const data = await ExtEncryption.encrypt(JSON.stringify(message.draft));
             await browser.storage.local.set({ popupDraft: { enc: 1, data } });
@@ -922,7 +1133,10 @@
 
       case 'SAVE_PENDING_ATTACHMENTS':
         _enqueueDraftWork(async () => {
-          const data = await ExtEncryption.encrypt(JSON.stringify(message.attachments || []));
+          // With the mail they were picked for (the popup's draft id).
+          const data = await ExtEncryption.encrypt(JSON.stringify({
+            draftId: String(message.draftId || ''), attachments: message.attachments || [],
+          }));
           await browser.storage.local.set({ pendingAttachments: { enc: 1, data } });
           return { success: true };
         }).then(sendResponse).catch(() => sendResponse({ success: false }));
@@ -934,12 +1148,15 @@
           const p = stored && stored.pendingAttachments;
           if (!p) return null;
           await browser.storage.local.remove('pendingAttachments');
-          if (Array.isArray(p)) return p; // legacy plaintext hand-off
+          // Legacy plaintext hand-off: a bare list, like the oldest encrypted one.
+          if (Array.isArray(p)) return _parkedAttachmentsFor(p, message.draftId, !!message.strict);
+          let parked;
           try {
-            return JSON.parse(await ExtEncryption.decrypt(p.data));
+            parked = JSON.parse(await ExtEncryption.decrypt(p.data));
           } catch (e) {
             return null;
           }
+          return _parkedAttachmentsFor(parked, message.draftId, !!message.strict);
         }).then(sendResponse).catch(() => sendResponse(null));
         return true;
 
@@ -963,7 +1180,7 @@
         return false;
 
       case 'TAKE_PENDING_DRIVE_LINKS':
-        ProtonDrive.takePendingLinks()
+        ProtonDrive.takePendingLinks(message.draftId, !!message.strict)
           .then(sendResponse)
           .catch(() => sendResponse(null));
         return true;
@@ -1365,7 +1582,10 @@
       //     FREE_ALLOWED check above; additionally requires Proton Scribe. ---
       case 'AI_CAPABILITY':
         if (message.accountId) {
-          ProtonAIAssistant.getCapability(message.accountId)
+          // force: the popup asks again, past the cache, when a locked
+          // trigger is clicked (the user may just have changed the setting
+          // or the plan in Proton Mail).
+          ProtonAIAssistant.getCapability(message.accountId, { force: message.force === true })
             .then(result => sendResponse(result))
             .catch(() => sendResponse({ available: false, mode: 'server', reason: 'error' }));
           return true;
@@ -1494,7 +1714,11 @@
                 keysUnlocked: account && account.keysUnlocked,
               });
             } catch (err) {
-              sendResponse({ error: err.message });
+              // gone: the message no longer exists (Proton answers with one of
+              // the codes its web client reads as "does not exist": 2061 for
+              // an id it cannot resolve, 2501 for not found), or its account
+              // was removed here. Offline, signed out, anything else: not gone.
+              sendResponse({ error: err.message, gone: _messageGone(err, message.accountId) });
             }
           })();
           return true;
@@ -1680,12 +1904,58 @@
     return run;
   }
 
+  /** The parked files a pick-up for the mail `draftId` gets (TAKE_PENDING_
+   *  ATTACHMENTS, which removes them either way). Only the files picked for
+   *  that mail: picked for a mail whose draft is gone (replaced, or a mail
+   *  link's compose), they are dropped. Stored before draft ids (a bare list),
+   *  or without one, they go to any mail, as before, but not to a `strict`
+   *  pick-up: the mail of a link, which a web page addressed, or a link
+   *  window reloaded since, which cannot tell what it holds. */
+  function _parkedAttachmentsFor(parked, draftId, strict) {
+    if (Array.isArray(parked)) return strict ? null : parked;
+    const id = parked && parked.draftId;
+    const mine = !!parked && (id ? id === String(draftId || '') : !strict);
+    return mine && Array.isArray(parked.attachments) ? parked.attachments : null;
+  }
+
+  /** SAVE_DRAFT with no draft: empty the one draft slot. With `onlyId`, only
+   *  while it still holds that mail: another popup window may have stored a
+   *  newer draft since (a mail link's compose after "Replace draft", or a
+   *  compose written in the toolbar popup). A stored draft without an id is
+   *  from before draft ids, whose id its window gave it in memory only. */
+  async function _dropStoredDraft(onlyId) {
+    if (onlyId) {
+      const got = await browser.storage.local.get('popupDraft');
+      const d = got && got.popupDraft;
+      let stored = null;
+      if (d) {
+        try { stored = d.enc ? JSON.parse(await ExtEncryption.decrypt(d.data)) : d; } catch (_) { stored = null; }
+      }
+      if (stored && stored.id && stored.id !== onlyId) return;
+    }
+    await browser.storage.local.remove('popupDraft');
+  }
+
+  /** GET_MESSAGE: whether `err` says the message is gone for good (see there). */
+  function _messageGone(err, accountId) {
+    if (!ProtonAccounts.getAccount(accountId)) return true;
+    return !!err && (err.code === 2061 || err.code === 2501);
+  }
+
   // Listener wrapper: dispatches synchronously once init is done; until then,
   // defers each message until the init promise resolves. Preserves the
   // original sync/async return contract of _handleMessage so fire-and-forget
   // cases still close the channel cleanly.
   browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (_initDone) return _handleMessage(message, sender, sendResponse);
+    // A clicked mailto: link needs only what the fast start loads (Premium,
+    // the accounts, their web slots): its tab does not wait for the first
+    // fetch, which after a browser start can take a while.
+    if (message && message.type === 'OPEN_MAILTO') {
+      ensureInitialized();
+      _loaded.then(() => _handleMessage(message, sender, sendResponse));
+      return true;
+    }
     let respondedSync = false;
     const wrappedRespond = (val) => { respondedSync = true; sendResponse(val); };
     ensureInitialized().then(() => {

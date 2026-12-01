@@ -26,6 +26,9 @@
   const urlParams = new URLSearchParams(location.search);
   const driveMode = urlParams.get('mode') === 'drive';
   const uploadId = urlParams.get('uploadId') || '';
+  // The mail the files are picked for (the popup's draft id): a pick-up for
+  // another mail leaves them out.
+  const draftId = urlParams.get('draft') || '';
 
   const pendingFiles = []; // attach mode: { name, type, size, data (base64) }
   const pickedFiles = [];  // drive mode: File objects (never pre-read)
@@ -342,7 +345,7 @@
     // Hand the files to the background, which stores them encrypted until
     // the popup picks them up (attachment bytes must not rest in plaintext)
     const res = await browser.runtime.sendMessage({
-      type: 'SAVE_PENDING_ATTACHMENTS', attachments: pendingFiles,
+      type: 'SAVE_PENDING_ATTACHMENTS', attachments: pendingFiles, draftId,
     }).catch(() => null);
     if (!res || !res.success) {
       // Encrypt/storage failed (e.g. storage quota with large files). Keep

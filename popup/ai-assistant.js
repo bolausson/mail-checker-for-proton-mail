@@ -251,7 +251,7 @@ const PopupScribe = (() => {
 
     if (!res || !res.ok) {
       if (res && res.error === 'ABORTED') { closeOpen(); return; } // user cancelled, no error UI
-      _renderError(resultEl, res || {}, t);
+      _renderError(resultEl, res || {}, t, ctx.locale);
       return;
     }
 
@@ -280,15 +280,55 @@ const PopupScribe = (() => {
     });
   }
 
-  function _renderError(resultEl, res, t) {
+  // The longest wait a rate-limit message names: 31 days, enough for a
+  // monthly allowance. A longer Retry-After is no wait anyone can plan around
+  // (more likely a "never" sentinel or a broken value), so it gets the
+  // message without a number, as a missing one does.
+  const MAX_NAMED_WAIT_SEC = 31 * 24 * 3600;
+
+  /**
+   * The server's wait as a phrase in the UI language ("in 5 minutes"), or
+   * null when none should be named. Each unit takes over from one and a half
+   * of it, so the count stays small: seconds up to 90, then minutes up to 90,
+   * hours up to 36, then days. The count is rounded up, so a retry at the
+   * named time is never early, and it names at most half again the real
+   * wait. The words come from the browser's Intl.RelativeTimeFormat, which
+   * puts count and unit in the form the language needs ("in 5 Minuten",
+   * "5 minuutin päästä"); a language it cannot format names no wait.
+   */
+  function _waitPhrase(sec, locale) {
+    if (typeof sec !== 'number' || !(sec > 0) || sec > MAX_NAMED_WAIT_SEC) return null;
+    let value;
+    let unit;
+    if (sec <= 90) { value = Math.ceil(sec); unit = 'second'; }
+    else if (sec <= 90 * 60) { value = Math.ceil(sec / 60); unit = 'minute'; }
+    else if (sec <= 36 * 3600) { value = Math.ceil(sec / 3600); unit = 'hour'; }
+    else { value = Math.ceil(sec / (24 * 3600)); unit = 'day'; }
+    // Serbian is shown in Latin script; Intl's default for "sr" is Cyrillic.
+    const tag = locale === 'sr' ? 'sr-Latn' : (locale || 'en');
+    try {
+      if (typeof Intl === 'undefined' || typeof Intl.RelativeTimeFormat !== 'function') return null;
+      if (!Intl.RelativeTimeFormat.supportedLocalesOf([tag]).length) return null;
+      return new Intl.RelativeTimeFormat(tag, { numeric: 'always', style: 'long' }).format(value, unit);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function _renderError(resultEl, res, t, locale) {
     let msg;
     switch (res.error) {
       case 'NO_ENTITLEMENT': msg = t('scribeNeedsScribe'); break;
+      case 'SETUP_REQUIRED': msg = t('scribeSetupFirst'); break;
       case 'DEVICE_MODE': msg = t('scribeDeviceMode'); break;
       case 'APP_VERSION':
       case 'OFF':
       case 'TIMEOUT': msg = t('scribeUnavailable'); break;
-      case 'RATE_LIMITED': msg = res.retryAfterSec ? t('scribeRateLimitedSec', res.retryAfterSec) : t('scribeRateLimited'); break;
+      case 'RATE_LIMITED': {
+        const wait = _waitPhrase(res.retryAfterSec, locale);
+        msg = wait ? t('scribeRateLimitedIn', wait) : t('scribeRateLimited');
+        break;
+      }
       case 'HARMFUL':
       case 'REJECTED': msg = t('scribeHarmful'); break;
       case 'TOO_LONG': msg = t('scribeTooLong'); break;
@@ -303,13 +343,30 @@ const PopupScribe = (() => {
   // ── Public API ──
 
   /** One-time global wiring. deps: { sendMessage, connect, showToast, t, isPremium, setHTML } */
-  function init(deps) { _deps = deps; }
+  function init(deps) { _deps = deps; _rechecks.clear(); }
+
+  // A trigger that is shown but locked, by the capability reason: what its
+  // click says. Proton Mail answers both with a step of its own before any
+  // generation (the upsell, and the one-time setup choice).
+  const LOCKED_MESSAGE = new Map([
+    ['no-entitlement', 'scribeNeedsScribe'],
+    ['unset', 'scribeSetupFirst'],
+  ]);
+  // A click on a locked trigger asks the background again, past its cache, at
+  // most this often per account; clicks in between only repeat the message.
+  const LOCKED_RECHECK_MS = 10 * 1000;
+  // How long that check may take before the click shows the message anyway;
+  // an answer after that only updates the trigger.
+  const LOCKED_GRACE_MS = 1500;
+  const _rechecks = new Map(); // accountId -> { at, pending }
 
   /**
    * Refresh a Scribe trigger button for the given editor context.
    * Decides visibility from capability and stores the ctx for click handling.
    * ctx: { accountId, recipient, sender, locale, isHtml,
    *        getText, replace, insert, snapshot, restore }
+   * The ctx object is kept as given, never copied: its sender is a getter
+   * read when a request goes out.
    */
   async function update(buttonEl, ctx) {
     if (!buttonEl) return;
@@ -330,46 +387,113 @@ const PopupScribe = (() => {
         const wasOpen = !!_openEl;
         closeOpen();
         if (wasOpen) return;
+        if (buttonEl._scribeLock) { _lockedClick(buttonEl, cur); return; }
         _portal(_buildMenu(cur, buttonEl), buttonEl);
       });
     }
+    // Another account's lock does not apply to this ctx. The same account's
+    // lock stays until this answer, which may be sharing a check still out.
+    if (!buttonEl._scribeCtx || buttonEl._scribeCtx.accountId !== ctx.accountId) buttonEl._scribeLock = undefined;
     buttonEl._scribeCtx = ctx;
+    _syncChecking(buttonEl);
 
     let cap;
     try { cap = await _deps.sendMessage({ type: 'AI_CAPABILITY', accountId: ctx.accountId }); }
     catch (e) { cap = { available: false, reason: 'error' }; }
+    // A newer update for this button (another account or editor) wins.
+    if (buttonEl._scribeCtx !== ctx) return;
+    _apply(buttonEl, ctx, cap, false);
+  }
 
+  /** Show, lock or hide the trigger for a capability answer; quiet: no note. */
+  function _apply(buttonEl, ctx, cap, quiet) {
+    const locked = cap && !cap.available ? LOCKED_MESSAGE.get(cap.reason) : undefined;
+    buttonEl._scribeCtx = ctx;
+    buttonEl._scribeLock = locked;
     if (cap && cap.available) {
       buttonEl.classList.remove('hidden');
       buttonEl.title = _deps.t('scribe');
-    } else if (cap && cap.reason === 'no-entitlement') {
-      // Discoverable: show, but clicking explains it needs Proton Scribe.
+    } else if (locked) {
+      // Discoverable: shown, but clicking says what is missing.
       buttonEl.classList.remove('hidden');
-      buttonEl.title = _deps.t('scribeNeedsScribe');
-      buttonEl._scribeCtx = { ...ctx, _locked: 'NO_ENTITLEMENT' };
-      _rewireLocked(buttonEl);
+      buttonEl.title = _deps.t(locked);
     } else {
-      // device-mode / off / error → hide (respect the user's "Run on device" choice).
+      // device-mode / off / app-version / error → hide (respect the user's
+      // "Run on device" or "Off" choice, and the organisation's).
       buttonEl.classList.add('hidden');
-      if (cap && cap.reason === 'device-mode' && !_deviceNoteShown) {
+      if (!quiet && cap && cap.reason === 'device-mode' && !_deviceNoteShown) {
         _deviceNoteShown = true;
         _deps.showToast(_deps.t('scribeDeviceMode'));
       }
     }
   }
 
-  // When locked (no entitlement), the trigger shows the upsell instead of the menu.
-  function _rewireLocked(buttonEl) {
-    if (buttonEl._scribeLockedWired) return;
-    buttonEl._scribeLockedWired = true;
-    buttonEl.addEventListener('click', (e) => {
-      if (buttonEl._scribeCtx && buttonEl._scribeCtx._locked) {
-        e.preventDefault();
-        e.stopPropagation();
-        closeOpen();
-        _deps.showToast(_deps.t('scribeNeedsScribe'));
-      }
-    }, true);
+  // A locked trigger was clicked. The answer it shows may be minutes old and
+  // the user may just have fixed it in Proton Mail, so the background is
+  // asked again past its cache: if the answer is now yes, the menu opens as
+  // for any click. Meanwhile the trigger shows it is checking; an answer that
+  // takes longer than LOCKED_GRACE_MS gets the message shown anyway, and then
+  // only updates the trigger. Escape, or another editor popup opening,
+  // cancels it the same way (the answer then only updates the trigger, and
+  // Escape still reaches popup.js); leaving the editor (another message, the
+  // preview or compose closing) drops the answer. A failed check changes
+  // nothing.
+  async function _lockedClick(buttonEl, cur) {
+    const lock = buttonEl._scribeLock;
+    let state = _rechecks.get(cur.accountId);
+    if (!state) { state = { at: 0, pending: false, button: null }; _rechecks.set(cur.accountId, state); }
+    if (state.pending) return; // the trigger already shows that its check is out
+    const now = Date.now();
+    if (now - state.at < LOCKED_RECHECK_MS) { _deps.showToast(_deps.t(lock)); return; }
+    state.pending = true;
+    state.at = now;
+    state.button = buttonEl;
+    _syncChecking(buttonEl);
+
+    let left = false;
+    let late = false;
+    // Nothing on screen to close: passive, so Escape cancels it but still
+    // reaches popup.js.
+    const entry = { passive: true, close: () => { left = true; } };
+    PopupEditorToolbar.registerPopup(entry);
+    // The editor moved on, or its trigger is gone: nothing to show at all.
+    const gone = () => buttonEl._scribeCtx !== cur || !buttonEl.isConnected || !!buttonEl.closest('.hidden');
+    const grace = setTimeout(() => {
+      late = true;
+      if (!left && !gone()) _deps.showToast(_deps.t(lock));
+    }, LOCKED_GRACE_MS);
+
+    let cap;
+    try { cap = await _deps.sendMessage({ type: 'AI_CAPABILITY', accountId: cur.accountId, force: true }); }
+    catch (e) { cap = null; }
+    finally {
+      clearTimeout(grace);
+      state.pending = false;
+      PopupEditorToolbar.unregisterPopup(entry);
+      _syncChecking(buttonEl);
+    }
+    if (gone()) return;
+    // Cancelled or late: a definite answer still updates the trigger, but
+    // opens nothing and says nothing.
+    const quiet = left || late;
+    if (!cap || (!cap.available && cap.reason === 'error')) {
+      if (!quiet) _deps.showToast(_deps.t(lock));
+      return;
+    }
+    _apply(buttonEl, cur, cap, quiet);
+    if (quiet) return;
+    if (cap.available) _portal(_buildMenu(cur, buttonEl), buttonEl);
+    else if (buttonEl._scribeLock) _deps.showToast(_deps.t(buttonEl._scribeLock));
+  }
+
+  /** The trigger looks busy while a check it started for the account it now shows is out. */
+  function _syncChecking(buttonEl) {
+    const ctx = buttonEl._scribeCtx;
+    const st = ctx && _rechecks.get(ctx.accountId);
+    const on = !!(st && st.pending && st.button === buttonEl);
+    buttonEl.classList.toggle('scribe-checking', on);
+    if (on) buttonEl.setAttribute('aria-busy', 'true');
+    else buttonEl.removeAttribute('aria-busy');
   }
 
   return { init, update, close: closeOpen };

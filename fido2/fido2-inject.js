@@ -260,7 +260,18 @@
       result = await browser.runtime.sendMessage({
         type: 'FIDO2_COMPLETE', credential: payload,
       });
-      if (result && result.error) return showError('Authentication failed: ' + result.error);
+      // errorText: a message of ours the background has already translated
+      // (this page has no translations of its own), for Proton's session limit
+      // or our Pro check. It ends the attempt, as on the CAPTCHA page, which
+      // stops offering its puzzle; here that means Close only. The background
+      // has dropped the pending sign-in for both (_fido2ErrorReply), so a retry
+      // could not work, and Close reopens the popup on its normal view. The
+      // session-limit text tells the user to sign in again from there.
+      if (result && result.error) {
+        showError(result.errorText || ('Authentication failed: ' + result.error));
+        if (result.errorText) show('btn-retry', false);
+        return;
+      }
     } catch (e) {
       return showError('Failed: ' + e.message);
     }

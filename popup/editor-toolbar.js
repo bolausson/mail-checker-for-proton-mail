@@ -50,12 +50,17 @@ const PopupEditorToolbar = (() => {
   // Escape closes any open editor popup first (and stops the keystroke from
   // also closing the surrounding preview/compose panel). Registered once;
   // editor-toolbar.js loads before popup.js so this runs before popup.js's
-  // Escape handler.
+  // Escape handler. An entry marked passive has nothing on screen (a locked
+  // Scribe trigger's pending check): it is cancelled too, but the key still
+  // reaches popup.js.
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && activePopups.length) {
+      const shown = activePopups.some((p) => !p.passive);
       closeAllPopups();
-      e.stopImmediatePropagation();
-      e.preventDefault();
+      if (shown) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+      }
     }
   });
 

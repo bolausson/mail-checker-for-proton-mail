@@ -57,7 +57,7 @@ function sandbox(names, env, state) {
   if (lets.length) parts.push('let { ' + lets.join(', ') + ' } = __state;');
   parts.push('const { ' + Object.keys(env).join(', ') + ' } = __env;');
   for (const n of names) parts.push(lift(n));
-  parts.push('return { ' + names.join(', ') + ' };');
+  parts.push('return { ' + names.join(', ') + ', __state: () => ({ ' + lets.join(', ') + ' }) };');
   return new Function('__env', '__state', parts.join('\n\n'))(env, state || {});
 }
 
@@ -88,7 +88,7 @@ describe('sending from the reader shows the arrow at once, unless the send is sc
    * is what the row showed before the send (none means no span at all, which
    * is how createMessageItem draws an unflagged message).
    */
-  function setup({ mode = 'reply', deliveryTime = null, flags = {}, rowArrow = null } = {}) {
+  function setup({ mode = 'reply', deliveryTime = null, flags = {}, rowArrow = null, answer = { success: true } } = {}) {
     document.body.innerHTML =
       '<span id="preview-reply-state"></span>' +
       '<ul id="message-list">' +
@@ -107,6 +107,7 @@ describe('sending from the reader shows the arrow at once, unless the send is sc
     const msg = Object.assign({ ID, _accountId: 'acc1', Unread: 0 }, flags);
     const sent = [];
     const toasts = [];
+    const ui = [];
     const noop = () => {};
     const chips = (list) => ({ commitPending: noop, getChips: () => list });
     const replyText = document.createElement('textarea');
@@ -142,17 +143,19 @@ describe('sending from the reader shows the arrow at once, unless the send is sc
       },
       replyDriveShare: { reset: noop },
       browser: {
-        runtime: { sendMessage: async (payload) => { sent.push(payload); return { success: true }; } },
+        runtime: { sendMessage: async (payload) => { sent.push(payload); return answer; } },
       },
       _sendErrorMessage: (code) => code,
       _renderReplyAttachments: noop,
       _clearDraft: noop,
+      _linkWindowDone: (...a) => ui.push('linkWindowDone:' + a.join(',')),
+      _updateReplyModeUI: () => ui.push('ui'),
       doAction: noop,
       _syncPreviewReadButton: noop,
-      closePreview: async () => {},
-    }, { _replyAttachments: [], _replyBaseline: '' });
+      closePreview: async (o) => { ui.push('closePreview:' + JSON.stringify(o || {})); },
+    }, { _replyAttachments: [], _replyBaseline: '', _replyEditorOpen: true, _draftId: 'R1' });
 
-    return { H, msg, sent, toasts };
+    return { H, msg, sent, toasts, ui, replyText };
   }
 
   async function send(opts) {
@@ -186,6 +189,30 @@ describe('sending from the reader shows the arrow at once, unless the send is sc
     expect(order.indexOf('msg-reply-state')).toBeLessThan(order.indexOf('msg-time'));
     // Only the answered message's row changes.
     expect(rowArrows('msg-other')).toBeNull();
+  });
+
+  it('sent, the reply editor ends (the message stays open), so no later save stores the sent reply again', async () => {
+    // Left open and empty, the popup's close stored it again as a reply,
+    // which came back with the message at the next open and made a mail link
+    // ask about an "unsent draft".
+    const { H, ui } = await send({ mode: 'reply' });
+    expect(H.__state()._replyEditorOpen).toBe(false);
+    expect(ui).toEqual(['ui', 'linkWindowDone:1500,true']);
+  });
+
+  it('sent with archive, the message is closed once, by force (the send cleared the draft)', async () => {
+    const s = setup({ mode: 'reply' });
+    await s.H.handleSendReply(true);
+    expect(s.ui.filter((u) => u.startsWith('closePreview:'))).toEqual(['closePreview:{"force":true}']);
+  });
+
+  it('refused, the reply editor stays as it was, with the text to try again', async () => {
+    const s = setup({ mode: 'reply', answer: { error: 'NETWORK' } });
+    await s.H.handleSendReply(false);
+    expect(s.toasts).toEqual(['NETWORK']);
+    expect(s.replyText.value).toBe('Thanks, see you then.');
+    expect(s.H.__state()._replyEditorOpen).toBe(true);
+    expect(s.ui).toEqual([]);
   });
 
   it('reply-all and forward put their own arrow on the row', async () => {

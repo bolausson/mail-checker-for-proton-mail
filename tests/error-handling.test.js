@@ -1,7 +1,8 @@
 /**
  * Tests for API error classification: Retry-After honoring, permanent
- * refresh-token failures (HTTP 400/422), and account-disabled error codes
- * (10002/10003) marking the account with authError.
+ * refresh-token failures (HTTP 400/422), account-disabled error codes
+ * (10002/10003) marking the account with authError, and Proton's session
+ * limit (10406) at sign-in, which travels on as our own code word only.
  *
  * auth.js and accounts.js are browser IIFEs, so we eval them with stubbed
  * globals (same pattern as ics-parsing.test.js).
@@ -644,5 +645,83 @@ describe('ProtonAccounts reactive-refresh coalesce (Opera 10013 race)', () => {
     // ...so no false "session expired", and just the request + one retry went out.
     expect(accounts.getAccount('acc1').authError).toBeFalsy();
     expect(calls.filter((u) => u.includes('mail/v4/messages'))).toHaveLength(2);
+  });
+});
+
+describe('Code 10406 (session limit) at sign-in', () => {
+  // A made-up sample in our own words, with a fake token: never a real body.
+  const FAKE_TOKEN = 'zzTESTtoken0000aaaa1111bbbb2222cccc';
+  const SAMPLE = 'Too many devices are signed in to this test account. ' +
+    '<a href="https://account.example.org/sign-out-everywhere#selector=' + FAKE_TOKEN + '">Sign out of every device</a>';
+
+  /** Every request answers 200, except the one whose path contains `part`. */
+  function limitAt(part, status = 422) {
+    return vi.fn(async (url) => (String(url).includes(part)
+      ? makeJsonResponse({ ok: false, status, body: { Code: 10406, Error: SAMPLE, Details: { Link: SAMPLE } } })
+      : makeJsonResponse({ ok: true, status: 200, body: { KeySalts: [], User: { ID: 'u1', Keys: [] } } })));
+  }
+
+  async function expectLimit(promise, status) {
+    const err = await promise.then(() => { throw new Error('expected a rejection'); }, (e) => e);
+    expect(err).toMatchObject({ message: 'SESSION_LIMIT_REACHED', code: 10406, status });
+    expect(err.details).toBeUndefined();
+    expect(err.cause).toBeUndefined();
+    const all = JSON.stringify({ ...err, message: err.message });
+    expect(all).not.toContain(FAKE_TOKEN);
+    expect(all).not.toContain('href');
+    return err;
+  }
+
+  it('at auth/v4/info: our code word with Proton\'s code and status, no text, no Details', async () => {
+    globalThis.fetch = limitAt('auth/v4/info');
+    await expectLimit(ProtonAuth.login('someone@example.org', 'pw'), 422);
+  });
+
+  it('at auth/v4/2fa, for a code and for a security key, with the status as it came', async () => {
+    const partial = { uid: 'u', accessToken: 'a', refreshToken: 'r', passwordMode: 1 };
+    globalThis.fetch = limitAt('auth/v4/2fa', 403);
+    await expectLimit(ProtonAuth.submit2FA(partial, '123456'), 403);
+    globalThis.fetch = limitAt('auth/v4/2fa', 403);
+    await expectLimit(ProtonAuth.submitFIDO2(partial, {}), 403);
+  });
+
+  it('from the key salts or the user lookup while the login completes', async () => {
+    const pending = { uid: 'u', accessToken: 'a', refreshToken: 'r', passwordMode: 2 };
+    globalThis.fetch = limitAt('core/v4/keys/salts');
+    await expectLimit(ProtonAuth.submitMailboxPassword(pending, 'pw'), 422);
+    globalThis.fetch = limitAt('core/v4/users');
+    await expectLimit(ProtonAuth.submitMailboxPassword(pending, 'pw'), 422);
+  });
+
+  it('leaves other sign-in codes as they were (9001 keeps the Details the CAPTCHA needs)', async () => {
+    globalThis.fetch = vi.fn(async () => makeJsonResponse({ ok: false, status: 422, body: {
+      Code: 9001, Error: 'Human verification required',
+      Details: { HumanVerificationToken: 'hv', HumanVerificationMethods: ['captcha'] },
+    } }));
+    const hv = await ProtonAuth.login('someone@example.org', 'pw').catch((e) => e);
+    expect(hv).toMatchObject({ message: 'Human verification required', code: 9001 });
+    expect(hv.details).toEqual({ HumanVerificationToken: 'hv', HumanVerificationMethods: ['captcha'] });
+    globalThis.fetch = vi.fn(async () => makeJsonResponse({ ok: false, status: 422, body: { Code: 8002, Error: 'Incorrect login credentials' } }));
+    expect((await ProtonAuth.login('someone@example.org', 'pw').catch((e) => e)).message).toBe('Incorrect login credentials');
+  });
+
+  it('the mailbox-password check reports the session limit, not a wrong password, and keeps the pending sign-in', async () => {
+    const accounts = await makeAccounts();
+    const login = vi.spyOn(ProtonAuth, 'login').mockResolvedValue({ needsMailboxPassword: true, uid: 'u', accessToken: 'a',
+      refreshToken: 'r', passwordMode: 2, _username: 'someone@example.org' });
+    const mbx = vi.spyOn(ProtonAuth, 'submitMailboxPassword').mockResolvedValue({ success: true, uid: 'u', accessToken: 'a',
+      refreshToken: 'r', keyPassword: 'kp', keyPasswords: {} });
+    try {
+      expect(await accounts.login('someone@example.org', 'pw')).toEqual({ needsMailboxPassword: true });
+      globalThis.fetch = limitAt('core/v4/users');
+      await expectLimit(accounts.submitMailboxPassword('mbx'), 422);
+      expect(accounts.hasPendingMailboxPassword()).toBe(true);
+      // Any other failure of that check is still a wrong mailbox password.
+      globalThis.fetch = vi.fn(async () => makeJsonResponse({ ok: false, status: 500, body: { Code: 2000, Error: 'Server error' } }));
+      expect((await accounts.submitMailboxPassword('mbx').catch((e) => e)).message).toBe('Mailbox password is incorrect');
+    } finally {
+      login.mockRestore();
+      mbx.mockRestore();
+    }
   });
 });

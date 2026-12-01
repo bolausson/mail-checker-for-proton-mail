@@ -623,17 +623,35 @@
     browser.storage.local.set({ debugLogging: debugLogging.checked });
   });
 
+  // One exported line per stored entry. Every value is cleaned once more on the
+  // way out (lib/log-safe.js): an entry stored before the background cleaned its
+  // entries can still hold Proton's raw error text, and a line break in a value
+  // would otherwise start a line that reads like an entry of its own. Without
+  // the cleaner, text values are left out rather than exported as stored. The
+  // time and the event name are always our own and stay as stored.
+  function _diagExportLine(e) {
+    const { t, event, ...rest } = e || {};
+    const isText = (v) => typeof v === 'string' || (v !== null && typeof v === 'object');
+    const value = (k, v) => {
+      if (typeof ProtonLogSafe === 'undefined') return isText(v) ? '' : v;
+      try {
+        return ProtonLogSafe.field(k, v, event, true);
+      } catch (_) {
+        return isText(v) ? '' : v;
+      }
+    };
+    const head = `${t}  ${event}`;
+    const extra = Object.keys(rest).map((k) => `${k}=${value(k, rest[k])}`).join(' ');
+    return `${head}  ${extra}`.trimEnd();
+  }
+
   // Export the persistent auth/session diagnostic log (background ProtonDiag,
   // stored in storage.local so it survives service-worker death + browser
   // restarts) as a plain-text file. Contains token *fingerprints* only.
   btnExportDiag.addEventListener('click', async () => {
     const stored = await browser.storage.local.get('_authDiag');
     const log = stored._authDiag || [];
-    const lines = log.map((e) => {
-      const { t, event, ...rest } = e;
-      const extra = Object.keys(rest).map((k) => `${k}=${rest[k]}`).join(' ');
-      return `${t}  ${event}  ${extra}`.trimEnd();
-    });
+    const lines = log.map(_diagExportLine);
     // Environment goes in the header because support cannot ask for it later:
     // by the time a log arrives, the answer is a round trip away. "Chromium
     // fork" matters specifically, see lib/browser-info.js. The extension

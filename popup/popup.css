@@ -300,12 +300,20 @@ body.hide-premium-ui #preview-attachments {
 .upgrade-btn:hover {
   color: #ffa000;
 }
+/* The upgrade toast is brand purple in every theme, so it takes plain
+   colours rather than the theme accents. White text needs 4.5:1 at every
+   point of the gradient, so it runs from the brand purple (5.15:1) down to
+   Proton's pressed shade of it (7.23:1), not up to a lighter one: #936DFF
+   was 3.58:1. On the hover tint the label darkens to that shade too;
+   #6D4AFF there was 4.48:1. Keyboard focus gets a white ring of its own,
+   at least 5.15:1 against the purple. tests/toast-undo-contrast.test.js
+   keeps all of that. */
 .upgrade-toast {
   position: fixed;
   left: 50%;
   bottom: 16px;
   transform: translateX(-50%);
-  background: linear-gradient(135deg, #6D4AFF, #936DFF);
+  background: linear-gradient(135deg, #6D4AFF, #573BCC);
   color: white;
   padding: 10px 14px;
   border-radius: 10px;
@@ -329,6 +337,11 @@ body.hide-premium-ui #preview-attachments {
 }
 .upgrade-toast-btn:hover {
   background: #f0edff;
+  color: #573BCC;
+}
+.upgrade-toast-btn:focus-visible {
+  outline: 2px solid white;
+  outline-offset: 2px;
 }
 
 /* States */
@@ -1036,7 +1049,14 @@ body.hide-premium-ui #preview-attachments {
   display: flex;
   align-items: center;
   gap: 8px;
-  white-space: nowrap;
+  /* Short messages stay on one line; a long one wraps inside the popup
+     instead of running off both edges (the explicit width keeps the
+     centred box from shrinking to half the popup). */
+  white-space: normal;
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
+  text-align: center;
 }
 
 .toast.visible {
@@ -3015,7 +3035,7 @@ body[data-color-scheme="dark"] .dropdown-item:hover .dropdown-icon-wrap {
   transition: background 0.15s, color 0.15s, border-color 0.15s;
 }
 
-.reply-mode-btn:hover {
+.reply-mode-btn:hover:where(:not(:disabled)) {
   background: var(--bg-hover);
   color: var(--text);
 }
@@ -3024,6 +3044,12 @@ body[data-color-scheme="dark"] .dropdown-item:hover .dropdown-icon-wrap {
   background: var(--purple);
   color: var(--btn-text);
   border-color: var(--purple);
+}
+
+/* Greyed out while the open message loads (_setReplyActionsEnabled). */
+.reply-mode-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .reply-mode-btn svg {
@@ -5013,6 +5039,11 @@ body[data-theme="brutalist"] { font-family: var(--font-head); }
 .scribe-trigger:hover { background: color-mix(in srgb, var(--purple) 14%, transparent); color: var(--purple); }
 .scribe-trigger svg { filter: drop-shadow(0 0 0 transparent); transition: transform .15s ease; }
 .scribe-trigger:hover svg { transform: scale(1.12) rotate(-6deg); }
+/* A locked trigger whose click is asking Proton again. */
+.scribe-trigger.scribe-checking { cursor: progress; opacity: .6; }
+@media (prefers-reduced-motion: no-preference) {
+  .scribe-trigger.scribe-checking svg { animation: scribe-pulse 1.1s infinite ease-in-out; }
+}
 
 /* Shared floating-surface look for the menu + panels. */
 .scribe-menu, .scribe-panel {
@@ -5103,7 +5134,9 @@ body[data-theme="brutalist"] { font-family: var(--font-head); }
 .scribe-btn-primary {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 6px 13px; border: none; border-radius: 8px;
-  background: linear-gradient(135deg, #6D4AFF, #936DFF); color: #fff;
+  /* White on the brand purple down to its pressed shade: 5.15:1 at worst,
+     4.90:1 under the hover brightness (#936DFF was 3.58:1). */
+  background: linear-gradient(135deg, #6D4AFF, #573BCC); color: #fff;
   font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer;
   box-shadow: 0 2px 8px color-mix(in srgb, var(--purple) 40%, transparent);
   transition: filter .12s ease, transform .06s ease;

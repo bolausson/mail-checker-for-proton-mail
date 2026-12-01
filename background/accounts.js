@@ -36,6 +36,18 @@ const ProtonAccounts = (() => {
   // a browser restart) or null.
   let _snapshotSource = null;
 
+  /** An error for the console: Proton's text can be HTML with a link that holds
+   *  a token (Code 10406), so print it cleaned, with its code and HTTP status
+   *  (lib/log-safe.js). Only the code and status if the cleaner is missing. */
+  function _errForLog(err) {
+    try {
+      if (typeof ProtonLogSafe !== 'undefined') return ProtonLogSafe.errorLine(err);
+    } catch (_) { /* logging must never break the caller */ }
+    const code = err && err.code !== undefined ? ' code=' + err.code : '';
+    const status = err && err.status !== undefined ? ' status=' + err.status : '';
+    return (code + status).trim();
+  }
+
   /** Strip body-derived / runtime fields (the `_snippet` preview and any other
    *  underscore-prefixed field): keep only serialisable message metadata. */
   function _sanitizeMessagesForDisk(messages) {
@@ -234,7 +246,7 @@ const ProtonAccounts = (() => {
       // to the single-passphrase path, which still signs in.
       return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
     } catch (e) {
-      console.warn('[ProtonAccounts] Could not restore per-key passphrases:', e.message);
+      console.warn('[ProtonAccounts] Per-key passphrase restore failed;', e.message);
       return {};
     }
   }
@@ -883,7 +895,7 @@ const ProtonAccounts = (() => {
       const addresses = addrResult.Addresses || [];
       if (addresses.length > 0) email = addresses[0].Email;
     } catch (e) {
-      if (warnOnEmailError) console.warn('[ProtonAccounts] Could not fetch email:', e.message);
+      if (warnOnEmailError) console.warn('[ProtonAccounts] Could not fetch email:', _errForLog(e));
     }
 
     // Enrich: userId from /users (for account alignment), unless already known.
@@ -958,7 +970,7 @@ const ProtonAccounts = (() => {
     try {
       await unlockKeys(account.id);
     } catch (err) {
-      console.warn('[ProtonAccounts] Key unlock failed:', err.message);
+      console.warn('[ProtonAccounts] Key unlock failed:', _errForLog(err));
     }
 
     debugLog('[ProtonAccounts] Account added' + (label ? ' (' + label + ')' : ''));
@@ -1047,6 +1059,10 @@ const ProtonAccounts = (() => {
     });
   }
 
+  // Proton's SESSION_LIMIT_REACHED (API_CUSTOM_ERROR_CODES), a sign-in refusal.
+  // auth.js maps it for the other sign-in steps; never a reason to flag an account.
+  const ERROR_CODE_SESSION_LIMIT = 10406;
+
   /**
    * Complete login for a two-password (legacy) account. Called after the user
    * enters their separate mailbox password. Derives the key passphrase from
@@ -1062,7 +1078,7 @@ const ProtonAccounts = (() => {
       result = await ProtonAuth.submitMailboxPassword(pending, mailboxPassword);
     } catch (err) {
       // _completeLogin failure (e.g. /users 401): keep pending session for retry.
-      console.warn('[ProtonAccounts] Mailbox password submission failed:', err.message);
+      console.warn('[ProtonAccounts] Mailbox password submission failed:', _errForLog(err));
       throw err;
     }
 
@@ -1090,6 +1106,9 @@ const ProtonAccounts = (() => {
       // is ever tried, so reporting it as a bad password sends the user round in
       // circles re-entering a correct one.
       if (err.code === 'PQC_UNSUPPORTED') throw err;
+      // Proton's session limit is no wrong password either, and its text must
+      // not travel on (auth.js _apiError does the same for the other steps).
+      if (err.code === ERROR_CODE_SESSION_LIMIT) throw ProtonAuth.sessionLimitError(err.status);
       // Wrong mailbox password (or unrelated key error). Pending session is
       // intentionally preserved so the user can retry.
       debugLog('[ProtonAccounts] Mailbox password validation failed:', err.message);
@@ -1330,7 +1349,10 @@ const ProtonAccounts = (() => {
    * An ERROR body is different: Proton's is {Code, Error, Details}, which is
    * diagnostic by design and carries no content. That is the part worth having,
    * and its absence is exactly what made "Invalid or missing message signature"
-   * so expensive to chase.
+   * so expensive to chase. Its Error is display text, though, and can be HTML
+   * with a link that carries a token (Code 10406), and Details can hold a
+   * verification token (9001): both go to ProtonDiag.record raw, which cleans
+   * them (lib/log-safe.js) before anything is stored.
    *
    * The query string is dropped: core/v4/keys?Email=... would otherwise put a
    * recipient's address in the log.
@@ -1342,10 +1364,10 @@ const ProtonAccounts = (() => {
       const fields = { method, path: String(path || '').split('?')[0], status };
       if (errorBody) {
         if (errorBody.Code !== undefined) fields.apiCode = errorBody.Code;
-        if (errorBody.Error !== undefined) fields.apiError = String(errorBody.Error).slice(0, 200);
-        if (errorBody.Details !== undefined) {
-          try { fields.apiDetails = JSON.stringify(errorBody.Details).slice(0, 300); } catch (_) { /* ignore */ }
-        }
+        // Raw on purpose: ProtonDiag.record cleans both, and Details has to
+        // arrive as an object for its token-named keys to be redacted by name.
+        if (errorBody.Error !== undefined) fields.apiError = String(errorBody.Error);
+        if (errorBody.Details !== undefined) fields.apiDetails = errorBody.Details;
       }
       ProtonDiag.record(errorBody ? 'api.fail' : 'api', fields);
     } catch (_) { /* tracing must never break a request */ }
@@ -1949,6 +1971,16 @@ const ProtonAccounts = (() => {
       account.viewModeCheckedAt = Date.now();
       debugLog('[ProtonAccounts] ViewMode for', account.email, 'changed to', ms.ViewMode, '(event)');
       try { await _save(); } catch (_) { /* rechecked daily anyway */ }
+    }
+    // The AI assistant's cached answer rests on the plan fields (User), the
+    // account's AIAssistantFlags (UserSettings) and, for members, the
+    // organisation's switch (Organization, OrganizationSettings). A change to
+    // any of them, or a Refresh, makes it forget that answer.
+    if (eventData.User || eventData.UserSettings || eventData.Organization ||
+        eventData.OrganizationSettings || eventData.Refresh) {
+      try {
+        if (typeof ProtonAIAssistant !== 'undefined') ProtonAIAssistant.clearCapability(accountId);
+      } catch (_) { /* never break event handling */ }
     }
     if (eventData.User || eventData.Addresses || eventData.Refresh) {
       invalidateKeys(accountId);
@@ -2952,6 +2984,35 @@ const ProtonAccounts = (() => {
     });
   }
 
+  // The User fields the AI assistant decides on; a fresh read that disagrees
+  // with the session copy on any of them makes the copy stale.
+  const _PLAN_FIELDS = ['Subscribed', 'NumAI', 'NumLumo', 'Role'];
+
+  /**
+   * The account's User object (core/v4/users): the session copy the key unlock
+   * keeps when it is fresh, else a new request; options.fresh always asks the
+   * API. The AI assistant reads the plan fields from it (Subscribed, NumAI,
+   * NumLumo, Role), as Proton Mail does to decide whether Scribe may be used.
+   * A new answer is not written back, as the session copy holds the user and
+   * the addresses as a pair; when a fresh answer shows the copy's plan fields
+   * are out of date, the copy is dropped instead, so a later read cannot fall
+   * back to it (the next unlock fetches both again).
+   */
+  async function getUser(accountId, options) {
+    const account = getAccount(accountId);
+    if (!account) throw new Error('Account not found');
+    const fresh = !!(options && options.fresh === true);
+    const cached = await _readBootstrap(account);
+    const copy = cached && cached.userResult && cached.userResult.User;
+    if (copy && !fresh) return copy;
+    const result = await request(accountId, 'GET', 'core/v4/users');
+    const user = (result && result.User) || null;
+    if (copy && user && _PLAN_FIELDS.some((key) => copy[key] !== user[key])) {
+      await invalidateBootstrap(accountId);
+    }
+    return user;
+  }
+
   async function getAddresses(accountId) {
     const result = await request(accountId, 'GET', 'core/v4/addresses');
     return (result.Addresses || [])
@@ -3008,7 +3069,7 @@ const ProtonAccounts = (() => {
         data: { MessageID: messageId },
       });
     } catch (err) {
-      console.warn('[ProtonAccounts] Phishing report API call failed:', err.message);
+      console.warn('[ProtonAccounts] Phishing report API call failed:', _errForLog(err));
       // Still consider it successful since we moved to spam
     }
   }
@@ -3022,6 +3083,8 @@ const ProtonAccounts = (() => {
   //   4. Build per-recipient send packages (_buildSendPackages):
   //      - Generate a random AES-256 session key
   //      - Encrypt the body with the session key
+  //      - For the user's own addresses (a +alias of one included): encrypt session key
+  //        with that address's own unlocked key (Type 1), without a key lookup
   //      - For internal (Proton) recipients: encrypt session key with their public key (Type 1)
   //      - For external recipients: send session key in the clear (Type 4 / ClearScheme)
   //   5. Send via POST /mail/v4/messages/{draftId}
@@ -3174,6 +3237,10 @@ const ProtonAccounts = (() => {
    * @param {object} senderPrivKey - Sender's PGP private key
    * @param {object} senderPubKey - Sender's PGP public key
    * @param {Array} [attachments] - Optional attachments to upload
+   * @param {object} [sendOptions] - Schedule, expiry and Encrypted-Outside options
+   * @param {Array} ownAddresses - Required: the account's addresses from
+   *   _resolveSenderInfo (core/v4/addresses), so a copy to one of them is
+   *   encrypted to its own key. Without them the send is refused.
    * @returns {string} Draft message ID
    */
   // Send-option limits (mirror Proton): schedule 2 min .. 90 days out; expiry <= 730 days.
@@ -3253,12 +3320,12 @@ const ProtonAccounts = (() => {
         // identifies the rejection exactly, where the prose is shared by
         // several causes; "Invalid or missing message signature" cost most of
         // an afternoon precisely because the code was thrown away. Details is
-        // Proton's own structured hint. None of these carry message content.
+        // Proton's own structured hint. None of these carry message content,
+        // but Details can carry a verification token: it goes as the object,
+        // so ProtonDiag.record can redact token-named keys by name.
         if (err.status !== undefined) fields.httpStatus = err.status;
         if (err.code !== undefined) fields.apiCode = err.code;
-        if (err.details !== undefined) {
-          try { fields.apiDetails = JSON.stringify(err.details).slice(0, 200); } catch (_) { /* ignore */ }
-        }
+        if (err.details !== undefined) fields.apiDetails = err.details;
       }
       ProtonDiag.record(event, fields);
     } catch (_) { /* diagnostics must never break send */ }
@@ -3371,7 +3438,7 @@ const ProtonAccounts = (() => {
     return out;
   }
 
-  async function _encryptAndSend(accountId, account, draftPayload, allRecipients, htmlBody, senderPrivKey, senderPubKey, attachments, sendOptions) {
+  async function _encryptAndSend(accountId, account, draftPayload, allRecipients, htmlBody, senderPrivKey, senderPubKey, attachments, sendOptions, ownAddresses) {
     sendOptions = sendOptions || {};
     _guardSendOptions(sendOptions);
     // Encrypt body for draft storage (encrypted to sender)
@@ -3408,7 +3475,7 @@ const ProtonAccounts = (() => {
       // Build send packages (includes per-recipient attachment key re-encryption)
       step = 'packages';
       packages = await _buildSendPackages(
-        accountId, account, allRecipients, htmlBody, senderPrivKey, uploadedAttachments, sendOptions);
+        accountId, account, allRecipients, htmlBody, senderPrivKey, uploadedAttachments, sendOptions, ownAddresses);
       const sendData = { AutoSaveContacts: 0, Packages: packages };
       if (sendOptions.deliveryTime) sendData.DeliveryTime = sendOptions.deliveryTime; // Unix seconds
       if (sendOptions.expiresIn) sendData.ExpiresIn = sendOptions.expiresIn;           // seconds from now
@@ -3464,7 +3531,7 @@ const ProtonAccounts = (() => {
           // user will sit watching "Sending...".
           await new Promise(r => setTimeout(r, 2000 * sendAttempt));
           packages = await _buildSendPackages(
-            accountId, account, allRecipients, htmlBody, senderPrivKey, uploadedAttachments, sendOptions);
+            accountId, account, allRecipients, htmlBody, senderPrivKey, uploadedAttachments, sendOptions, ownAddresses);
           sendData.Packages = packages;
         }
       }
@@ -3627,7 +3694,7 @@ const ProtonAccounts = (() => {
       },
       ParentID: parentMessageId,
       Action: replyAll ? 1 : 0, // Reply=0, ReplyAll=1
-    }, allRecipients, htmlBody, senderPrivKey, senderPubKey, attachments, sendOptions);
+    }, allRecipients, htmlBody, senderPrivKey, senderPubKey, attachments, sendOptions, addresses);
 
     debugLog('[ProtonAccounts] Reply sent for', account.email);
     // Only now, after the send actually succeeded: a failed send leaves the
@@ -3656,7 +3723,7 @@ const ProtonAccounts = (() => {
     const original = await getMessage(accountId, parentMessageId);
     if (!original) throw new Error('Original message not found');
 
-    const { fromAddr, senderPrivKey, senderPubKey, defaultAddr } =
+    const { fromAddr, senderPrivKey, senderPubKey, defaultAddr, addresses } =
       await _resolveSenderInfo(accountId, account, senderAddress, original);
 
     // forwardTo may be a single address string (legacy) or an array of
@@ -3722,7 +3789,7 @@ const ProtonAccounts = (() => {
       },
       ParentID: parentMessageId,
       Action: 2, // Forward
-    }, allRecipients, htmlBody, senderPrivKey, senderPubKey, attachments, sendOptions);
+    }, allRecipients, htmlBody, senderPrivKey, senderPubKey, attachments, sendOptions, addresses);
 
     debugLog('[ProtonAccounts] Message forwarded for', account.email);
     // Forward is independent of the reply flags: Proton shows both icons when
@@ -3743,11 +3810,24 @@ const ProtonAccounts = (() => {
    *   recipient's PGP public key, fetched via GET /core/v4/keys?Email=...
    * - External recipients (non-Proton, Type=4): session key sent in cleartext
    *   (Proton's clear scheme: body is still encrypted in transit via TLS).
+   * - The user's own addresses (Type=1, never looked up): a recipient that is
+   *   one of `ownAddresses` (ProtonSenderAlias.ownAddressFor), a +alias of one
+   *   included, gets the session key encrypted to that address's own unlocked
+   *   key, as WebClients does (encryptionPreferences.ts, selfSend). The key is
+   *   the one addressKeyMap holds for that address, picked by the rule that
+   *   also picks our signing key and our Sent copy's key, so on a
+   *   post-quantum account that address's v4 key; Proton's client takes the
+   *   v6 primary for mail (preferV6Keys). Still end-to-end, and every client
+   *   opens it.
    *
    * Attachment session keys are also re-encrypted per-recipient using the same
    * pattern, so each recipient can decrypt attachments independently.
    */
-  async function _buildSendPackages(accountId, account, toList, htmlBody, signingKey, uploadedAttachments, sendOptions) {
+  async function _buildSendPackages(accountId, account, toList, htmlBody, signingKey, uploadedAttachments, sendOptions, ownAddresses) {
+    // Every send path hands the account's addresses down (_resolveSenderInfo).
+    // One that did not would quietly look the user's own addresses up again,
+    // the clear copy this list exists to prevent: refuse instead.
+    if (!Array.isArray(ownAddresses)) throw new Error('_buildSendPackages: ownAddresses missing');
     const opts = sendOptions || {};
     const eoPassword = opts.eoPassword || '';
     const eoHint = opts.eoHint || '';
@@ -3829,7 +3909,58 @@ const ProtonAccounts = (() => {
       return _eoShared;
     }
 
+    // One Type 1 (internal) entry: the body and attachment session keys
+    // encrypted to one public key, a Proton recipient's or, for the user's
+    // own address, that address's own.
+    async function _internalAddress(pubKey) {
+      const bodyKeyPacket = await openpgp.encryptSessionKey({
+        data: sessionKeyData, algorithm,
+        encryptionKeys: [pubKey],
+        format: 'binary',
+      });
+
+      // Re-encrypt each attachment's session key for this recipient
+      const attKeyPackets = {};
+      for (const att of attList) {
+        const encAttKey = await openpgp.encryptSessionKey({
+          data: att.sessionKeyData, algorithm: att.algorithm,
+          encryptionKeys: [pubKey],
+          format: 'binary',
+        });
+        attKeyPackets[att.id] = ProtonBinary.uint8ToBase64(encAttKey);
+      }
+
+      return {
+        Type: 1,
+        BodyKeyPacket: ProtonBinary.uint8ToBase64(bodyKeyPacket),
+        Signature: 1,
+        ...(Object.keys(attKeyPackets).length > 0 && { AttachmentKeyPackets: attKeyPackets }),
+      };
+    }
+
     for (const recipient of toList) {
+      // One of the user's own addresses: a +alias of one, or the same address
+      // in other letters (ProtonSenderAlias.canonical). Proton's clients never
+      // ask the keys route about these; they encrypt to the address's own key,
+      // as internal (WebClients encryptionPreferences.ts, selfSend). In a real
+      // case the route answered "no key" for an own +alias, and the user's own
+      // copy went out as a clear Type 4 package. Type 1 also with an
+      // Encrypted-Outside password or an expiry: both concern outside
+      // recipients only.
+      const own = ProtonSenderAlias.ownAddressFor(recipient.Address, ownAddresses);
+      if (own) {
+        const ownKey = account.addressKeyMap && account.addressKeyMap[own.Email.toLowerCase()];
+        if (!ownKey) {
+          // Newer than the unlocked key set, or its key did not decrypt.
+          // Refuse rather than look it up, and re-read the keys before the
+          // next attempt.
+          invalidateKeys(accountId);
+          throw new Error('RECIPIENT_KEYS_UNREADABLE');
+        }
+        internalAddresses[recipient.Address] = await _internalAddress(ownKey.toPublic());
+        continue;
+      }
+
       // Type 4 ships the body session key in CLEAR TEXT, so a recipient may only
       // be classified external when Proton positively tells us they have no key.
       // An error here means we do not KNOW, and guessing "external" would
@@ -3893,29 +4024,7 @@ const ProtonAccounts = (() => {
         throw new Error('RECIPIENT_KEYS_UNREADABLE');
       }
 
-      const bodyKeyPacket = await openpgp.encryptSessionKey({
-        data: sessionKeyData, algorithm,
-        encryptionKeys: [recipientPubKey],
-        format: 'binary',
-      });
-
-      // Re-encrypt each attachment's session key for this recipient
-      const attKeyPackets = {};
-      for (const att of attList) {
-        const encAttKey = await openpgp.encryptSessionKey({
-          data: att.sessionKeyData, algorithm: att.algorithm,
-          encryptionKeys: [recipientPubKey],
-          format: 'binary',
-        });
-        attKeyPackets[att.id] = ProtonBinary.uint8ToBase64(encAttKey);
-      }
-
-      internalAddresses[recipient.Address] = {
-        Type: 1,
-        BodyKeyPacket: ProtonBinary.uint8ToBase64(bodyKeyPacket),
-        Signature: 1,
-        ...(Object.keys(attKeyPackets).length > 0 && { AttachmentKeyPackets: attKeyPackets }),
-      };
+      internalAddresses[recipient.Address] = await _internalAddress(recipientPubKey);
     }
 
     const packages = [];
@@ -4077,7 +4186,7 @@ const ProtonAccounts = (() => {
 
     // The address chosen in Compose, which may be a +alias of one (Pro), or
     // the account's default address.
-    const { fromAddr, senderPrivKey, senderPubKey } =
+    const { fromAddr, senderPrivKey, senderPubKey, addresses } =
       await _resolveSenderInfo(accountId, account, params.senderAddress || '');
 
     const allRecipients = [...toList, ...ccList, ...bccList];
@@ -4096,7 +4205,7 @@ const ProtonAccounts = (() => {
           Name: fromAddr.DisplayName || '',
         },
       },
-    }, allRecipients, htmlBody, senderPrivKey, senderPubKey, params.attachments, params.sendOptions);
+    }, allRecipients, htmlBody, senderPrivKey, senderPubKey, params.attachments, params.sendOptions, addresses);
 
     debugLog('[ProtonAccounts] New message sent from', account.email);
     return { success: true };
@@ -4127,7 +4236,7 @@ const ProtonAccounts = (() => {
       throw new Error('Keys not unlocked');
     }
 
-    const { fromAddr, senderPrivKey, senderPubKey, defaultAddr } =
+    const { fromAddr, senderPrivKey, senderPubKey, defaultAddr, addresses } =
       await _resolveSenderInfo(accountId, account, senderAddress);
 
     const toList = [{ Address: organizerEmail, Name: '' }];
@@ -4155,7 +4264,7 @@ const ProtonAccounts = (() => {
             Name: (fromAddr.DisplayName || defaultAddr.DisplayName) || '',
           },
         },
-      }, toList, htmlBody, senderPrivKey, senderPubKey, [icsAttachment]);
+      }, toList, htmlBody, senderPrivKey, senderPubKey, [icsAttachment], undefined, addresses);
       debugLog('[ProtonAccounts] Calendar RSVP sent to', organizerEmail);
     };
 
@@ -4338,7 +4447,7 @@ const ProtonAccounts = (() => {
       const passphrase = bootstrap.Passphrase;
       const calKeys = bootstrap.Keys || [];
       debugLog('[CalendarDecrypt] Bootstrap: keys:', calKeys.length,
-        'memberPassphrases:', passphrase?.MemberPassphrases?.length || 0);
+        'member passphrase count', passphrase?.MemberPassphrases?.length || 0);
       if (!passphrase || !passphrase.MemberPassphrases || calKeys.length === 0) return [];
 
       // Decrypt the member passphrase using our address keys
@@ -5277,6 +5386,7 @@ const ProtonAccounts = (() => {
     unstarMessages,
     labelMessages,
     unlabelMessages,
+    getUser,
     getAddresses,
     getLabels,
     getFolders,

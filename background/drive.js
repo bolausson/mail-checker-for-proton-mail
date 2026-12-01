@@ -987,16 +987,31 @@ const ProtonDrive = (() => {
     });
   }
 
-  /** Read-and-clear the finished links (popup pickup). */
-  function takePendingLinks() {
+  /** Read-and-clear the finished links (popup pickup). Only the links made
+   *  for the open mail (draftId) are handed out; the rest were made for a mail
+   *  whose draft is gone (replaced, or a mail link's compose), and are dropped
+   *  from here with them (each share stays in the user's Proton Drive). Links
+   *  stored before draft ids go to any mail, as before, but not to a `strict`
+   *  pick-up: the mail of a link, which a web page addressed, or a link
+   *  window reloaded since, which cannot tell what it holds. */
+  function takePendingLinks(draftId, strict) {
     return _enqueuePendingWork(async () => {
       const stored = await browser.storage.local.get('pendingDriveLinks');
       const p = stored && stored.pendingDriveLinks;
       if (!p) return null;
       await browser.storage.local.remove('pendingDriveLinks');
       if (!p.enc) return null;
-      try { return JSON.parse(await ExtEncryption.decrypt(p.data)); } catch (_) { return null; }
+      let list;
+      try { list = JSON.parse(await ExtEncryption.decrypt(p.data)); } catch (_) { return null; }
+      return _linksFor(list, draftId, strict);
     });
+  }
+
+  /** The finished links a pick-up for the mail `draftId` gets (see takePendingLinks). */
+  function _linksFor(list, draftId, strict) {
+    if (!Array.isArray(list)) return null;
+    const mine = list.filter((e) => e && (e.draftId ? e.draftId === String(draftId || '') : !strict));
+    return mine.length ? mine : null;
   }
 
   // ---------------------------------------------------------------------------
@@ -1105,6 +1120,7 @@ const ProtonDrive = (() => {
         // regardless; only the auto-insert-into-draft would be skipped.
         try {
           await _appendPendingLink({
+            draftId: String(job.options.draftId || ''),
             name: uploaded.name,
             size: f.size,
             url: link.url,

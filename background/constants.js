@@ -53,6 +53,9 @@ let _diagCapturing = false; // re-entrancy guard: a capture must not re-log
 function _fmtDiagArg(a) {
   if (typeof a === 'string') return a;
   if (a instanceof Error) return a.stack || (a.name + ': ' + a.message);
+  // lib/log-safe.js loads after this file but before any capture runs; its JSON
+  // replaces the value of every secret-named key before the object is text.
+  if (typeof ProtonLogSafe !== 'undefined') return ProtonLogSafe.json(a);
   try { return JSON.stringify(a); } catch (_) { return String(a); }
 }
 function _captureToDiag(level, args) {
@@ -60,7 +63,9 @@ function _captureToDiag(level, args) {
   if (typeof ProtonDiag === 'undefined' || !ProtonDiag.capture) return;
   _diagCapturing = true;
   try {
-    const msg = args.map(_fmtDiagArg).join(' ').replace(/\s+/g, ' ').slice(0, 1500);
+    // Only cut here: ProtonDiag.capture cleans the line (lib/log-safe.js), and it
+    // has to see invisible characters before any whitespace is collapsed.
+    const msg = args.map(_fmtDiagArg).join(' ').slice(0, 4096);
     ProtonDiag.capture(level, msg);
   } catch (_) { /* logging must never break the app */ }
   _diagCapturing = false;

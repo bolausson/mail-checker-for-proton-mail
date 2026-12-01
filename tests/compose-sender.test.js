@@ -242,8 +242,9 @@ describe('a Compose draft', () => {
       composeSendOpts: null,
       composeDriveShare: null,
       _noteDraftSave: () => {},
+      _ensureDraftId: () => 'draft-1',
       browser: { runtime: { sendMessage: async (m) => { stored = m.draft; return { success: true }; } } },
-    }, { _restoringDraft: false, _composeAccountId: 'acc1', _composeAttachments: [], _replyEditorOpen: false,
+    }, { _restoringDraft: false, _draftId: '', _composeAccountId: 'acc1', _composeAttachments: [], _replyEditorOpen: false,
       _selectedMsg: null, _composeSenderWant: want });
     _saveDraft();
     return stored;

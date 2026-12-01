@@ -28,6 +28,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { JSDOM } from 'jsdom';
 
 const SRC = readFileSync(join(__dirname, '..', 'popup', 'popup.js'), 'utf-8');
 
@@ -113,13 +114,292 @@ describe('the guard is wired where it has to be, not on one button', () => {
     // button made it prompt twice for the same reply.
     const calls = SRC.match(/(?<!function )_replyHasUnsentContent\(\)/g) || [];
     expect(calls.length).toBe(1); // only inside _confirmLeavingReply
-    expect(SRC).toMatch(/if \(await closePreview\(\)\) _clearDraft\(\);/);
+    // The X and Escape: the stored reply goes inside closePreview (_leftReply),
+    // so neither drops a draft that is not the open reply's.
+    expect(SRC.match(/if \(await closePreview\(\)\) _linkWindowDone\(\);/g)).toHaveLength(2);
   });
 
   it('the stored draft is dropped only when the close actually happened', () => {
     // closePreview resolves false when the user declines, so a cancelled close
     // must not fall through to _clearDraft.
     expect(SRC).not.toMatch(/_clearDraft\(\);\s*\n\s*await closePreview\(\);/);
+  });
+});
+
+describe('a reply the user left drops its stored draft, on every way out', () => {
+  // Only the X used to drop it. Archive, Trash, Spam, Phishing, Escape, the
+  // accounts view or another message left it stored, and with replies to
+  // messages no longer listed fetched back, the abandoned reply came back at
+  // every popup open, and a mail link asked about it as an unsent draft.
+  /**
+   * The real exits over one reply. `recipients`: what the reply's address
+   * fields hold now, against `baseRecipients`, what the editor filled in.
+   * `linkWindow`: the window was opened for a mail link.
+   */
+  function exits({ dirty = true, answer = true, draftId = 'R1', composeOpen = false, replyOpen = true,
+    recipients = [], baseRecipients = [], linkWindow = false, cc = [], bcc = [], pending = ['', '', ''], shown = true, restoring = false } = {}) {
+    const dom = new JSDOM('<!DOCTYPE html><body></body>');
+    const doc = dom.window.document;
+    const calls = [];
+    const el = (tag, hidden) => { const e = doc.createElement(tag); if (hidden) e.className = 'hidden'; return e; };
+    const chips = (list, p = '') => ({ getChips: () => list.map((address) => ({ address })), getPending: () => p });
+    const env = {
+      document: doc,
+      ProtonDialog: { confirm: async () => { calls.push('asked'); return answer; } },
+      ProtonI18n: { t: (k) => k },
+      composePanel: el('div', !composeOpen), previewPanel: el('div'), previewBody: el('div'),
+      replyBody: Object.assign(el('div'), { innerHTML: dirty ? '<p>typed</p>' : '<p></p>' }),
+      replyText: { value: '' }, replySendOpts: null, replyDriveShare: null,
+      chipForwardTo: chips(recipients, pending[0]), chipReplyCc: chips(cc, pending[1]), chipReplyBcc: chips(bcc, pending[2]),
+      _settings: { replyFormat: 'html' },
+      _renderReplyAttachments: () => {},
+      _clearDraft: (onlyId) => calls.push('clearDraft:' + onlyId),
+      _linkWindowDone: () => calls.push('linkWindowDone'),
+      _keptDraftNotShown: () => calls.push('keptDraftNotShown'),
+      _getNextMsgForAdvance: () => null,
+      doAction: (type) => calls.push(type),
+      showToast: () => {},
+      setTimeout: () => 0,
+    };
+    const base = JSON.stringify([[baseRecipients, ''], [[], ''], [[], '']]);
+    const src = 'const { ' + Object.keys(env).join(', ') + ' } = __env;\n'
+      + 'let _selectedMsg = ' + (shown ? "{ ID: 'M', _accountId: 'a' }" : 'null') + ', _readWhileOpenId = null, _replyAttachments = [], _restoringDraft = ' + restoring + ','
+      + ' _replyEditorOpen = ' + replyOpen + ", _replyBaseline = '<p></p>', _draftId = " + JSON.stringify(draftId) + ','
+      + ' _replyRecipientsBaseline = ' + JSON.stringify(base) + ', _linkWindow = ' + linkWindow + ';\n'
+      + ['_replyRecipientsNow', '_confirmLeavingReply', '_replyHasUnsentContent', '_leftReply', 'closePreview', 'handleArchive'].map(lift).join('\n')
+      + '\nreturn { closePreview, handleArchive };';
+    return { ...new Function('__env', src)(env), calls };
+  }
+  const click = { stopPropagation() {} };
+
+  it('Archive with "Discard": the reply\'s own draft goes, a link window\'s mail ends, the message is filed', async () => {
+    const x = exits();
+    await x.handleArchive(click, 'M', 'a');
+    expect(x.calls).toEqual(['asked', 'clearDraft:R1', 'linkWindowDone', 'ARCHIVE']);
+  });
+
+  it('declined: the reply, its draft and the message all stay', async () => {
+    const x = exits({ answer: false });
+    await x.handleArchive(click, 'M', 'a');
+    expect(x.calls).toEqual(['asked']);
+  });
+
+  it('nothing typed: no question, and its draft goes with it', async () => {
+    const x = exits({ dirty: false });
+    expect(await x.closePreview()).toBe(true);
+    expect(x.calls).toEqual(['clearDraft:R1', 'linkWindowDone']);
+  });
+
+  it('recipients typed or taken out are work too: asked first, kept on Keep, dropped on Discard', async () => {
+    // A forward starts with no recipients and an empty body: addresses typed
+    // into it were dropped without a question.
+    const keep = exits({ dirty: false, recipients: ['alice@example.org'], answer: false });
+    expect(await keep.closePreview()).toBe(false);
+    expect(keep.calls).toEqual(['asked']);
+    const discard = exits({ dirty: false, recipients: ['alice@example.org'], answer: true });
+    expect(await discard.closePreview()).toBe(true);
+    expect(discard.calls).toEqual(['asked', 'clearDraft:R1', 'linkWindowDone']);
+    // Reply all with one prefilled address taken out.
+    const trimmed = exits({ dirty: false, recipients: ['a@example.org'], baseRecipients: ['a@example.org', 'b@example.org'], answer: false });
+    expect(await trimmed.closePreview()).toBe(false);
+    // As filled in, and nothing typed: no question.
+    const untouched = exits({ dirty: false, recipients: ['a@example.org'], baseRecipients: ['a@example.org'] });
+    expect(await untouched.closePreview()).toBe(true);
+    expect(untouched.calls).not.toContain('asked');
+  });
+
+  it('a reply left before its first save leaves the slot to the older draft in it', async () => {
+    const x = exits({ dirty: false, draftId: '' });
+    expect(await x.closePreview()).toBe(true);
+    expect(x.calls).toEqual(['linkWindowDone']);
+  });
+
+  it('with a compose open on top, the slot holds the compose: it stays', async () => {
+    const x = exits({ dirty: false, composeOpen: true });
+    await x.closePreview();
+    expect(x.calls).not.toContain('clearDraft:R1');
+  });
+
+  it('forced exits keep it: a restore, a poll finding the message gone, a dead session, a send that cleared it', async () => {
+    const x = exits();
+    expect(await x.closePreview({ force: true })).toBe(true);
+    expect(x.calls).toEqual([]);
+  });
+
+  it('no reply open: nothing to drop; a link window lets go all the same (its reply was hidden first)', async () => {
+    const plain = exits({ replyOpen: false });
+    await plain.closePreview();
+    expect(plain.calls).toEqual([]);
+    const linked = exits({ replyOpen: false, linkWindow: true });
+    await linked.closePreview();
+    expect(linked.calls).toEqual(['linkWindowDone']);
+  });
+
+  it('a CC or BCC chip added, or an address still being typed in any field, asks first', async () => {
+    for (const extra of [{ cc: ['cc@example.org'] }, { bcc: ['bcc@example.org'] }, { pending: ['bob@example.org', '', ''] },
+      { pending: ['', 'carol@ex', ''] }, { pending: ['', '', 'dave'] }]) {
+      const x = exits({ dirty: false, answer: false, ...extra });
+      expect(await x.closePreview(), JSON.stringify(extra)).toBe(false);
+      expect(x.calls, JSON.stringify(extra)).toEqual(['asked']);
+    }
+    // Spaces alone are no address.
+    const blank = exits({ dirty: false, pending: ['   ', '', ''] });
+    expect(await blank.closePreview()).toBe(true);
+    expect(blank.calls).not.toContain('asked');
+  });
+
+  it('a link window closed by force with its reply hidden (Reply clicked off, then the message left the list) lets go', async () => {
+    const x = exits({ replyOpen: false, linkWindow: true });
+    expect(await x.closePreview({ force: true })).toBe(true);
+    expect(x.calls).toEqual(['linkWindowDone']);
+  });
+
+  it('a link window still writing its compose keeps the guard, forced or not', async () => {
+    const c = exits({ replyOpen: false, linkWindow: true, composeOpen: true });
+    await c.closePreview();
+    await c.closePreview({ force: true });
+    expect(c.calls).toEqual([]);
+  });
+
+  it('a link window closed by force while its kept reply is still being restored (its body loading): kept, and it says so', async () => {
+    const x = exits({ replyOpen: false, linkWindow: true, restoring: true });
+    expect(await x.closePreview({ force: true })).toBe(true);
+    expect(x.calls).toEqual(['keptDraftNotShown']);
+    // Not forced (Escape, the X): it lets go, and the restore then shows nothing.
+    const y = exits({ replyOpen: false, linkWindow: true, restoring: true });
+    await y.closePreview();
+    expect(y.calls).toEqual(['linkWindowDone']);
+  });
+
+  it('a link window showing nothing yet (its kept reply still being fetched) keeps the guard when the user acts in its inbox', async () => {
+    // The Accounts button, or Archive or Trash on a list row, all run closePreview.
+    // During the message fetch the restore is running (_restoringDraft set);
+    // during the short wait for the draft itself (GET_DRAFT) it is not yet.
+    for (const restoring of [false, true]) {
+      const x = exits({ replyOpen: false, linkWindow: true, shown: false, restoring });
+      await x.closePreview();
+      await x.closePreview({ force: true });
+      expect(x.calls, 'restoring ' + restoring).toEqual([]);
+    }
+  });
+
+  it('a link window closed by force on its kept reply (the message gone from the list, a sign-in): kept, and it says so', async () => {
+    const x = exits({ linkWindow: true });
+    expect(await x.closePreview({ force: true })).toBe(true);
+    expect(x.calls).toEqual(['keptDraftNotShown']);
+  });
+
+  it('opening another message is a way out too, and so is any caller of closePreview', () => {
+    // The release sits inside the block for an open that is not forced.
+    expect(lift('openPreview')).toMatch(/if \(!await _confirmLeavingReply\(opts && opts\.force\)\) return;\s*if \(!\(opts && opts\.force\)\) \{\s*if \(_replyEditorOpen\) _leftReply\(\);\s*(?:\/\/[^\n]*\n\s*)*else if \(_selectedMsg && composePanel\.classList\.contains\('hidden'\)\) _linkWindowDone\(\);\s*\}/);
+    expect(lift('closePreview')).toMatch(/if \(!await _confirmLeavingReply\(forced\)\) return false;[\s\S]*?if \(!forced && _replyEditorOpen\) _leftReply\(\);/);
+  });
+
+  it('recipients the editor filled in are no work: Reply, Reply all and Forward, and switching between them, ask nothing', () => {
+    const chips = (list) => ({ getChips: () => list.map((address) => ({ address })), getPending: () => '' });
+    const lists = { to: [], cc: [] };
+    const env = {
+      previewReply: { classList: { contains: () => false } }, replyBody: { innerHTML: '' }, replyText: { value: '' },
+      chipForwardTo: chips(lists.to), chipReplyCc: chips(lists.cc), chipReplyBcc: chips([]),
+      replySendOpts: null, _settings: { replyFormat: 'html' }, setTimeout: () => 0,
+      _scheduleDraftSave: () => {}, _updateReplyModeUI: () => {}, _prefillReplyBody: () => {}, __lists: lists,
+    };
+    const src = 'const { ' + Object.keys(env).join(', ') + ' } = __env;\n'
+      + "let _replyMode = 'reply', _replyEditorOpen = false, _replyBaseline = '', _replyRecipientsBaseline = '', _replyAttachments = [];\n"
+      // As the real one fills them: the sender, everyone else too for reply all, nobody for a forward.
+      + 'function _prefillReplyRecipients() {\n'
+      + "  __lists.to.length = 0; __lists.cc.length = 0;\n"
+      + "  if (_replyMode !== 'forward') __lists.to.push('sender@example.org');\n"
+      + "  if (_replyMode === 'replyAll') __lists.cc.push('other@example.org');\n"
+      + '}\n'
+      + ['_replyRecipientsNow', '_replyHasUnsentContent', '_handleReplyModeClick'].map(lift).join('\n')
+      + '\nreturn { click: _handleReplyModeClick, dirty: _replyHasUnsentContent };';
+    const r = new Function('__env', src)(env);
+    for (const mode of ['reply', 'replyAll', 'forward', 'reply']) {
+      r.click(mode);
+      expect(r.dirty(), mode).toBe(false);
+    }
+    // One typed: work.
+    lists.to.push('typed@example.org');
+    expect(r.dirty()).toBe(true);
+  });
+
+  it('every message opened or closed starts its reply from no recipients baseline', () => {
+    // So a restored reply's recipients, which the user chose, count as work.
+    expect(lift('openPreview')).toMatch(/_replyBaseline = '';\s*_replyRecipientsBaseline = '';/);
+    expect(lift('closePreview')).toMatch(/_replyBaseline = '';\s*_replyRecipientsBaseline = '';/);
+  });
+
+  describe('openPreview, run as it is', () => {
+    function opener({ replyOpen = false, composeOpen = false, shown = true } = {}) {
+      const doc = new JSDOM('<!DOCTYPE html><body></body>').window.document;
+      const calls = [];
+      const noop = () => {};
+      const el = (cls) => { const e = doc.createElement('div'); if (cls) e.className = cls; return e; };
+      const env = {
+        document: doc, ProtonI18n: { t: (k) => k }, _confirmLeavingReply: async () => true,
+        previewSender: el(), previewTime: el(), previewReplyState: el(), externalContentBanner: el(),
+        previewAvatar: el(), previewSubject: el(), previewTo: el(), previewLabels: el(), previewActionsEl: el(),
+        previewBody: el(), previewPanel: el(), calendarInviteEl: el(), btnToggleFormat: el(),
+        replyText: doc.createElement('textarea'), replyBody: el(), replyCcBccRows: el(), replyFromRow: el(),
+        createAvatarEl: () => { const w = el(); w.appendChild(el('msg-avatar')); return w; },
+        _renderReplyState: noop, _updateReplyModeUI: noop, formatFullTime: () => '', _senderIconsAllowed: () => false,
+        _updateCanvasButton: noop, _getFormatTitle: () => '', _previewModeFor: () => 'html', _updatePreviewModeIndicator: noop,
+        showPremiumUI: () => true, isPremium: () => true, _settings: {}, _setHTML: noop,
+        chipForwardTo: { clearChips: noop }, chipReplyCc: { clearChips: noop }, chipReplyBcc: { clearChips: noop },
+        replyPicker: { clear: noop }, _wantReplyFrom: noop, _updateNavButtons: noop, fetchAndShowBody: async () => {},
+        doAction: noop, _setReplyActionsEnabled: noop, composePanel: el(composeOpen ? '' : 'hidden'),
+        _leftReply: () => calls.push('leftReply'), _linkWindowDone: () => calls.push('linkWindowDone'),
+      };
+      const src = 'const { ' + Object.keys(env).join(', ') + ' } = __env;\n'
+        + 'let _selectedMsg = ' + (shown ? "{ ID: 'M' }" : 'null') + ", _readWhileOpenId = null, _externalContentLoaded = false, _replyMode = 'reply',"
+        + ' _replyEditorOpen = ' + replyOpen + ", _replyBaseline = '', _replyRecipientsBaseline = '', _rawPreviewBody = null,"
+        + " _previewMode = 'html', _replyAddresses = [], _openSeq = 0, _draftId = 'D1';\n"
+        + lift('openPreview') + '\nreturn { openPreview, draftId: () => _draftId };';
+      const api = new Function('__env', src)(env);
+      const msg = { ID: 'N', Subject: 's', Time: 1, Sender: { Name: 'A', Address: 'a@example.org' } };
+      return { open: (opts) => api.openPreview(msg, opts), calls, draftId: api.draftId };
+    }
+
+    it('another message lets a link window go; a forced open (a restore, a pop-out) does not', async () => {
+      const next = opener();
+      await next.open();
+      expect(next.calls).toEqual(['linkWindowDone']);
+      const forced = opener();
+      await forced.open({ force: true });
+      await forced.open({ force: true, readWhileOpen: true });
+      expect(forced.calls).toEqual([]);
+      const reply = opener({ replyOpen: true });
+      await reply.open();
+      expect(reply.calls).toEqual(['leftReply']);
+      const compose = opener({ composeOpen: true });
+      await compose.open();
+      expect(compose.calls).toEqual([]);
+    });
+
+    it('a window that showed nothing yet (still taking its mail) does not let go on the first message it opens', async () => {
+      const first = opener({ shown: false });
+      await first.open();
+      expect(first.calls).toEqual([]);
+    });
+
+    it('a message opened under an open compose keeps the compose\'s id; otherwise the reply starts with none', async () => {
+      // A pop-out's deep link under a restored compose: sending it must still
+      // clear the slot by its id.
+      const under = opener({ composeOpen: true });
+      await under.open({ force: true });
+      expect(under.draftId()).toBe('D1');
+      const plain = opener();
+      await plain.open();
+      expect(plain.draftId()).toBe('');
+    });
+  });
+
+  it('Move to folder and Snooze on the open message ask first, as Archive does, and stop on Keep', () => {
+    expect(SRC).toMatch(/item\.addEventListener\('click', async \(ev\) => \{\s*ev\.stopPropagation\(\);[\s\S]{0,300}?if \(_selectedMsg && _selectedMsg\.ID === msg\.ID && !await closePreview\(\)\) return;\s*if \(_settings\.autoMarkReadOnMoveToFolder\)/);
+    expect(SRC).toMatch(/if \(_selectedMsg && conversationIds\.includes\(_selectedMsg\.ConversationID\) && !await closePreview\(\)\) return;\s*const snoozeUntil/);
+    // The targets are read before the question: a click on it clears them.
+    expect(SRC).toMatch(/const conversationIds = _snoozeTargetConversationIds;\s*const accountId = _snoozeTargetAccountId;/);
   });
 });
 

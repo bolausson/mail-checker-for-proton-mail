@@ -347,9 +347,11 @@ describe('the open message shows the arrows, and clears them', () => {
       _updateNavButtons: noop,
       fetchAndShowBody: async () => {},
       doAction: noop,
+      _setReplyActionsEnabled: noop,
       browser: { runtime: { sendMessage: () => Promise.resolve(null) }, tabs: { create: noop } },
+      composePanel: Object.assign(el(), { className: 'hidden' }), _leftReply: noop, _linkWindowDone: noop,
     }, ['_selectedMsg', '_externalContentLoaded', '_replyMode', '_replyEditorOpen',
-      '_replyBaseline', '_rawPreviewBody', '_previewMode']);
+      '_replyBaseline', '_replyRecipientsBaseline', '_rawPreviewBody', '_previewMode', '_replyAddresses', '_openSeq']);
     openPreview = built.openPreview;
   });
 

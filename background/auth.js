@@ -253,10 +253,29 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
 
   // --- Direct fetch (unauthenticated, bypasses API module) ---
 
+  // Code 10406 (SESSION_LIMIT_REACHED in Proton's API_CUSTOM_ERROR_CODES): the
+  // account has as many sessions signed in as Proton allows it. Proton's text
+  // for it is HTML that ends in a link which signs out every device and carries
+  // a token, so neither the text nor the Details travel on: the error says
+  // SESSION_LIMIT_REACHED and keeps the code and HTTP status, and the popup and
+  // the sign-in pages show our own message for it (background.js
+  // _signInErrorReply, popup.js _localizeError).
+  const SESSION_LIMIT_CODE = 10406;
+
+  /** The error a sign-in step throws for Proton's session limit. */
+  function _sessionLimitError(status) {
+    const err = new Error('SESSION_LIMIT_REACHED');
+    err.code = SESSION_LIMIT_CODE;
+    err.status = status;
+    return err;
+  }
+
   /** Build a rich error from a failed API response. */
   function _apiError(body, status) {
+    if (body.Code === SESSION_LIMIT_CODE) return _sessionLimitError(status);
     const err = new Error(body.Error || `HTTP ${status}`);
     err.code = body.Code;
+    err.status = status;
     err.details = body.Details;
     return err;
   }
@@ -657,8 +676,9 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
           status: result.status, code: body.Code,
         });
       }
-      console.warn('[ProtonAuth] Refresh failed, HTTP', result.status,
-        'Code:', body.Code, 'Error:', body.Error);
+      // Status and code only. Proton's text can be HTML with a token in a
+      // link, and refresh.fail keeps a cleaned copy of it.
+      console.warn('[ProtonAuth] Refresh failed, HTTP', result.status, 'Code:', body.Code);
       throw err;
     }
 
@@ -688,6 +708,9 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
     // Exported so accounts.js can stamp the server date onto a 401 without
     // duplicating the parsing (and its null handling).
     parseDateHeader: _parseDateHeader,
+    // For the mailbox-password check in accounts.js, a sign-in step whose
+    // request does not come through _apiError.
+    sessionLimitError: _sessionLimitError,
     buildEoAuthFromModulus,
     // Drive share-URL passwords derive their symmetric key-packet passphrase
     // with the exact bcrypt-slice used for login key passwords (WebClients'
