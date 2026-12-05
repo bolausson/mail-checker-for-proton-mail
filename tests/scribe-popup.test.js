@@ -919,6 +919,7 @@ describe('popup.js wiring', () => {
         isPremium: () => true,
         _settings: {},
         _setHTML: (target) => { target.textContent = ''; },
+        _forgetEditorUndo: () => {},
         replyText: document.createElement('textarea'),
         replyPicker: { clear: () => {} },
         _wantReplyFrom: () => {},

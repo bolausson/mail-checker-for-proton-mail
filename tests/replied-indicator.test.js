@@ -334,6 +334,7 @@ describe('the open message shows the arrows, and clears them', () => {
       isPremium: () => true,
       _settings: {},
       _setHTML: (target) => { target.textContent = ''; },
+      _forgetEditorUndo: () => {},
       replyText: document.createElement('textarea'),
       replyBody: el(),
       chipForwardTo: { clearChips: noop },

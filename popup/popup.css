@@ -2558,12 +2558,25 @@ body[data-color-scheme="dark"] .dropdown-item:hover .dropdown-icon-wrap {
   gap: 8px;
 }
 
+/* A button: it applies the colour it shows. */
 .cp-preview {
   width: 28px;
   height: 28px;
   border-radius: 50%;
   border: 2px solid var(--border);
   flex-shrink: 0;
+  padding: 0;
+  cursor: pointer;
+  appearance: none;
+  transition: transform 0.1s, border-color 0.1s;
+}
+.cp-preview:hover {
+  transform: scale(1.08);
+  border-color: var(--text-secondary);
+}
+.cp-preview:focus-visible {
+  outline: 2px solid var(--purple);
+  outline-offset: 2px;
 }
 
 .cp-hex-input {
@@ -2621,6 +2634,15 @@ body[data-color-scheme="dark"] .dropdown-item:hover .dropdown-icon-wrap {
 .cp-reset:hover {
   color: var(--purple);
   border-color: var(--purple);
+}
+
+/* The mail editor's reset takes a colour off selected text: nothing to do at a bare caret. */
+.cp-reset[aria-disabled="true"],
+.cp-reset[aria-disabled="true"]:hover {
+  opacity: 0.5;
+  cursor: default;
+  color: var(--text-secondary);
+  border-color: var(--border);
 }
 
 .account-notif-toggle {

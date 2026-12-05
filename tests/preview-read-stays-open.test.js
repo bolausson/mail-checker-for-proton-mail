@@ -511,6 +511,7 @@ describe('a reply to a message read while open survives the popup closing', () =
       replySendOpts: null, replyDriveShare: null,
       _draftReplyBody: () => '<p>my reply</p>',
       _historyFor: () => null,
+      _forgetEditorUndo: () => {},
       _noteDraftSave: () => {},
       _ensureDraftId: () => 'draft-1',
       _updateReplyModeUI: () => {},

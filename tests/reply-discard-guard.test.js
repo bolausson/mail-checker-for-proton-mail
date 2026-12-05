@@ -345,7 +345,7 @@ describe('a reply the user left drops its stored draft, on every way out', () =>
         createAvatarEl: () => { const w = el(); w.appendChild(el('msg-avatar')); return w; },
         _renderReplyState: noop, _updateReplyModeUI: noop, formatFullTime: () => '', _senderIconsAllowed: () => false,
         _updateCanvasButton: noop, _getFormatTitle: () => '', _previewModeFor: () => 'html', _updatePreviewModeIndicator: noop,
-        showPremiumUI: () => true, isPremium: () => true, _settings: {}, _setHTML: noop,
+        showPremiumUI: () => true, isPremium: () => true, _settings: {}, _setHTML: noop, _forgetEditorUndo: noop,
         chipForwardTo: { clearChips: noop }, chipReplyCc: { clearChips: noop }, chipReplyBcc: { clearChips: noop },
         replyPicker: { clear: noop }, _wantReplyFrom: noop, _updateNavButtons: noop, fetchAndShowBody: async () => {},
         doAction: noop, _setReplyActionsEnabled: noop, composePanel: el(composeOpen ? '' : 'hidden'),

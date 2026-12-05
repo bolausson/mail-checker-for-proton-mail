@@ -139,6 +139,7 @@ describe('surviving the reopen', () => {
     const saved = hist.serialize();
     const fresh = harness(0);
     fresh.hist.restore(saved);
+    fresh.state.html = 'ab'; // the draft's text, restored with it
     expect(fresh.hist.undo()).toBe('history');
     expect(fresh.state.html).toBe('a');
   });
@@ -210,6 +211,173 @@ describe('stepping without touching the browser', () => {
   });
 });
 
+describe('a step starts from what the editor shows', () => {
+  // The browser's own undo and redo move the editor without the history knowing. Stepping from
+  // where the cursor was left jumped forward past the start, or over typing not recorded yet.
+  it('back from the first state: nothing, never a jump forward', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab', 'abc']) { state.html = h; hist.record(); }
+    state.html = 'a'; // the browser undid its way back here
+    hist.moved();
+    expect(hist.stepBack()).toBe(false);
+    expect(state.html).toBe('a');
+  });
+
+  it('back from an earlier state the browser reached: on from there', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab', 'abc', 'abcd']) { state.html = h; hist.record(); }
+    state.html = 'ab';
+    hist.moved();
+    expect(hist.stepBack()).toBe(true);
+    expect(state.html).toBe('a');
+  });
+
+  it('back from markup not recorded yet: it is recorded first, so a step forward comes back to it', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab']) { state.html = h; hist.record(); }
+    state.html = 'abX';
+    expect(hist.stepBack()).toBe(true);
+    expect(state.html).toBe('ab');
+    expect(hist.stepForward()).toBe(true);
+    expect(state.html).toBe('abX');
+  });
+
+  it('forward from an edit not recorded yet: nothing lies ahead of it any more', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab', 'abc']) { state.html = h; hist.record(); }
+    hist.stepBack(); // 'ab'
+    state.html = 'abY'; // typed, within the idle pause
+    expect(hist.stepForward()).toBe(false);
+    expect(state.html).toBe('abY');
+    expect(hist.serialize()).toEqual(['a', 'ab', 'abY']);
+  });
+
+  it('too big to record: no step away from it, rather than lose it', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab']) { state.html = h; hist.record(); }
+    const big = 'x'.repeat(H.MAX_STATE_BYTES + 1);
+    state.html = big;
+    expect(hist.stepBack()).toBe(false);
+    expect(state.html).toBe(big);
+  });
+
+  it('a draft restored on an earlier state than its newest: the first step goes back from that one', () => {
+    const { state, hist } = harness(0);
+    state.html = 'ab'; // the draft's text is put in first, then its history
+    hist.restore(['a', 'ab', 'abc']);
+    expect(hist.index).toBe(1);
+    expect(hist.stepBack()).toBe(true);
+    expect(state.html).toBe('a');
+  });
+});
+
+describe("after the browser's own undo or redo", () => {
+  it('back from a state the browser reached but nothing saved: no step (it would bring undone text back)', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['one', 'one two', 'one two three']) { state.html = h; hist.record(); }
+    state.html = ''; // the browser undid everything typed, back to a start never saved
+    hist.moved();
+    expect(hist.stepBack()).toBe(false);
+    expect(state.html).toBe('');
+    expect(hist.length).toBe(3);
+  });
+
+  it('forward: no step, the history cannot tell what lies ahead of where the browser put the editor', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab', 'abc']) { state.html = h; hist.record(); }
+    hist.stepBack(); // 'ab'
+    state.html = 'abX'; // the browser redid something typed meanwhile
+    hist.moved();
+    expect(hist.stepForward()).toBe(false);
+    expect(state.html).toBe('abX');
+  });
+
+  it('a record there saves what it shows as the newest, without guessing between equal states', () => {
+    // The same markup can be saved twice (a typo and its deletion): which one the browser brought
+    // back cannot be told, and guessing the older one redid the typo on the next Ctrl+Y.
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab', 'abc']) { state.html = h; hist.record(); }
+    state.html = 'a';
+    hist.moved();
+    expect(hist.record()).toBe(true);
+    expect(hist.serialize()).toEqual(['a', 'ab', 'abc', 'a']);
+    expect(hist.stepForward()).toBe(false); // the newest: nothing ahead
+    expect(state.html).toBe('a');
+  });
+
+  it('an edit drops what lay ahead at once, without reading the editor', () => {
+    let html = '';
+    let reads = 0;
+    const hist = H.create({ getHtml: () => { reads += 1; return html; }, setHtml: (h) => { html = h; } });
+    for (const h of ['a', 'ab', 'abc']) { html = h; hist.record(); }
+    hist.stepBack(); // 'ab'
+    reads = 0;
+    hist.dropAhead();
+    expect(reads).toBe(0);
+    expect(hist.serialize()).toEqual(['a', 'ab']);
+    hist.dropAhead(); // nothing ahead any more: a no-op
+    expect(hist.length).toBe(2);
+  });
+
+  it('forward is no step after the browser moved, even where the markup is the state the cursor is on', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab', 'abc']) { state.html = h; hist.record(); }
+    hist.stepBack(); // 'ab'
+    hist.moved(); // e.g. its redo of a letter typed and deleted again: the same markup, later
+    expect(hist.stepForward()).toBe(false);
+    expect(state.html).toBe('ab');
+  });
+
+  it('a step not next door leaves the history unsure: a step back then goes from the saved state shown', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab', 'abc', 'abcd']) { state.html = h; hist.record(); }
+    state.html = 'a';
+    expect(hist.follow()).toBe(false);
+    expect(hist.stepBack()).toBe(false); // 'a' is the first: nothing before it, no jump to 'abcd'
+    expect(state.html).toBe('a');
+  });
+
+  it('a step the history did not take itself, somewhere other than next door, leaves it not knowing where it is', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab', 'abc']) { state.html = h; hist.record(); }
+    state.html = 'zz';
+    expect(hist.follow()).toBe(false);
+    expect(hist.stepForward()).toBe(false);
+    expect(state.html).toBe('zz');
+  });
+});
+
+describe('following a step taken elsewhere', () => {
+  // A colour reset is undone and redone by its own exact means (popup.js),
+  // to the very states recorded around it. Without following, the next
+  // fallback step would show the state the editor already shows.
+  it('moves the cursor to the state next to it that the editor now shows', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab', 'abc']) { state.html = h; hist.record(); }
+    state.html = 'ab';
+    expect(hist.follow()).toBe(true);
+    expect(hist.index).toBe(1);
+    expect(hist.undo()).toBe('history');
+    expect(state.html).toBe('a');
+    state.html = 'ab';
+    expect(hist.follow()).toBe(true);
+    expect(hist.index).toBe(1);
+  });
+
+  it('stays put for anything else: the same state, a state further away, or unknown markup', () => {
+    const { state, hist } = harness(0);
+    for (const h of ['a', 'ab', 'abc']) { state.html = h; hist.record(); }
+    expect(hist.follow()).toBe(false);
+    state.html = 'a';
+    expect(hist.follow()).toBe(false);
+    state.html = 'zzz';
+    expect(hist.follow()).toBe(false);
+    expect(hist.index).toBe(2);
+    const empty = harness(0);
+    expect(empty.hist.follow()).toBe(false);
+  });
+});
+
 describe('granularity', () => {
   it('keeps enough steps that a paragraph is not one of them', () => {
     // The first version recorded on the draft-save debounce, so several lines
@@ -235,26 +403,35 @@ describe('how the popup wires it up', () => {
     expect(POPUP).toContain('rh.restore(draft.replyHistory)');
   });
 
-  it('does NOT intercept the shortcut', () => {
-    // Calling execCommand('undo') by hand quietly does nothing once the DOM
-    // has been touched by script, so the coarse fallback ran instead of native
-    // undo and swallowed whole paragraphs. Letting the browser handle the key
-    // keeps its word-at-a-time granularity, caret placement and IME handling.
-    const at = POPUP.indexOf('const isUndo = ');
+  // The editor's own keydown handler, from its first line to the end of its fallback.
+  function keydownHandler() {
+    const at = POPUP.indexOf("el.addEventListener('keydown', (e) => {");
     expect(at).toBeGreaterThan(-1);
     // Sliced to the end of the handler rather than a fixed length: the fixed
     // window silently fell short once the handler grew, and the assertion
     // below it stopped reaching the code it was meant to check.
     const end = POPUP.indexOf('}, 0);', at);
     expect(end).toBeGreaterThan(at);
-    const handler = POPUP.slice(at, end);
-    expect(handler).not.toContain('preventDefault');
+    return POPUP.slice(at, end);
+  }
+
+  it('does NOT intercept the shortcut, but right after a colour reset the browser cannot undo', () => {
+    // Calling execCommand('undo') by hand quietly does nothing once the DOM
+    // has been touched by script, so the coarse fallback ran instead of native
+    // undo and swallowed whole paragraphs. Letting the browser handle the key
+    // keeps its word-at-a-time granularity, caret placement and IME handling.
+    const handler = keydownHandler();
+    // The one exception: the reset's own exact undo and redo, only while the
+    // editor shows exactly the markup it starts from (tests/color-picker.test.js
+    // runs it).
+    const own = /if \(_stepColorReset\(el, isUndo\)\) \{\s*e\.preventDefault\(\);\s*return;\s*\}/.exec(handler);
+    expect(own).not.toBeNull();
+    expect(handler.replace(own[0], '')).not.toContain('preventDefault');
     expect(handler).toContain('stepBack');
   });
 
   it('only falls back when the browser changed nothing', () => {
-    const at = POPUP.indexOf('const isUndo = ');
-    const handler = POPUP.slice(at, POPUP.indexOf('}, 0);', at));
+    const handler = keydownHandler();
     expect(handler).toContain('const before = el.innerHTML');
     expect(handler).toContain('if (el.innerHTML !== before)');
   });
@@ -262,8 +439,9 @@ describe('how the popup wires it up', () => {
   it('cancels a pending record when an undo starts', () => {
     // A state recorded mid-undo would become a new branch and discard
     // everything ahead of the cursor.
-    const at = POPUP.indexOf('const isUndo = ');
-    expect(POPUP.slice(at - 400, at + 400)).toContain('clearTimeout(idle)');
+    const handler = keydownHandler();
+    expect(handler.indexOf('clearTimeout(idle)')).toBeGreaterThan(-1);
+    expect(handler.indexOf('clearTimeout(idle)')).toBeLessThan(handler.indexOf('setTimeout('));
   });
 
   it('records on a typing pause, not on the draft-save debounce', () => {

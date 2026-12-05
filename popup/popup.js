@@ -2788,6 +2788,7 @@
     _setHTML(previewBody, '<div class="spinner"></div>');
     replyText.value = '';
     replyBody.textContent = '';
+    _forgetEditorUndo(replyBody);
     chipForwardTo.clearChips();
     chipReplyCc.clearChips();
     chipReplyBcc.clearChips();
@@ -3611,6 +3612,8 @@
    * on send). Honors html vs plain-text reply mode.
    */
   function _prefillReplyBody() {
+    // The same reply in another mode: its typing can still be undone back to.
+    _forgetEditorUndo(replyBody, true);
     const replyHtml = _settings.replyFormat === 'html';
     if (_replyMode === 'forward' || !_selectedMsg) {
       if (replyHtml) _setHTML(replyBody, ''); else replyText.value = '';
@@ -4993,6 +4996,7 @@
         composeSubject.value = draft.composeSubject || '';
         _showSavedAt(draft.savedAt);
         _setHTML(composeBody, draft.composeBody || '');
+        _forgetEditorUndo(composeBody, true);
         // The editor now shows the newest saved state, so the history cursor
         // starts at the end and Ctrl+Z walks backwards from here.
         const ch = _historyFor(composeBody);
@@ -5060,6 +5064,7 @@
         replyText.value = draft.replyText || '';
         _showSavedAt(draft.savedAt);
         _setHTML(replyBody, draft.replyBody || '');
+        _forgetEditorUndo(replyBody, true);
         const rh = _historyFor(replyBody);
         if (rh) rh.restore(draft.replyHistory);
         _resolveDraftCidImages();
@@ -5607,6 +5612,7 @@
 
       if (replyHtml) {
         replyBody.textContent = '';
+        _forgetEditorUndo(replyBody);
       } else {
         replyText.value = '';
       }
@@ -5716,6 +5722,105 @@
     return _editorHistories.get(el);
   }
 
+  // Colour resets (editor-toolbar.js), per editor, oldest first. A reset is made by script, which
+  // the browser's own undo cannot take back: its steps no longer match the text they refer to. The
+  // toolbar hands over each reset's own undo and redo instead, which put back the very nodes those
+  // steps refer to, so the browser's undo carries on correctly from there. A reset is undone only
+  // while the editor shows exactly its result with nothing typed on top still in place, and redone
+  // only while the editor shows exactly what it started from: whatever was typed since goes first,
+  // through the browser. The resets still in place come first in the list, then the ones undone
+  // (the newest undone first). The keyboard is the way in: the context menu's Undo and Redo are
+  // the browser's, and greyed out while its own stack has nothing.
+  const _colorResets = new Map();
+  // Where undo has to stop: the result of the newest reset that had to be dropped from the list
+  // (the caps below), { html, buried } like a reset. The browser's own undo from there would run
+  // older steps on text that reset changed; nothing before it can be undone any more.
+  const _colorResetStops = new Map();
+  // More than any real editing session needs; the markup kept for them is capped as well (a pasted
+  // image makes it megabytes).
+  const MAX_COLOR_RESETS = 30;
+  const MAX_COLOR_RESET_CHARS = 16 * 1024 * 1024;
+
+  /**
+   * The editor got a new text (another message, a new mail, a draft loaded): nothing of the old
+   * one is to be undone or redone in it, so the saved history goes too. Kept (keepHistory) for
+   * the same reply in another mode, whose typing can still be undone back to, and for a draft,
+   * whose own history replaces it next; even then nothing lies ahead to redo into the new text.
+   */
+  function _forgetEditorUndo(el, keepHistory) {
+    if (!el) return;
+    _colorResets.delete(el);
+    _colorResetStops.delete(el);
+    const hist = _historyFor(el);
+    if (!hist) return;
+    if (keepHistory) hist.dropAhead();
+    else hist.restore([]);
+  }
+
+  // Which step a key press asks for: 'undo', 'redo' or null. By the letter it types, or on a
+  // layout without Latin letters (Cyrillic, Greek) by the key code the browser itself goes by
+  // there (Z and Y, wherever the layout puts them; Dvorak's ';' on the Z key is no undo). Ctrl+Alt
+  // is AltGr on Windows, which types a character.
+  function _undoStepOf(e) {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return null;
+    let k = (e.key || '').toLowerCase();
+    if (!/^[a-z]$/.test(k)) k = e.keyCode === 90 ? 'z' : e.keyCode === 89 ? 'y' : k;
+    const isUndo = k === 'z' && !e.shiftKey;
+    const isRedo = (k === 'z' && e.shiftKey) || k === 'y';
+    return isUndo ? 'undo' : isRedo ? 'redo' : null;
+  }
+
+  /** The newest reset still in place in `list`, and the one undone last (each or null). */
+  function _resetEnds(list) {
+    let i = list.findIndex((r) => r.undone);
+    if (i === -1) i = list.length;
+    return { newest: i > 0 ? list[i - 1] : null, undone: i < list.length ? list[i] : null };
+  }
+
+  /**
+   * Undo or redo a colour reset in `el`, if that is what this step means now: undo the newest
+   * reset still in place while the editor shows its result, redo the one undone last while the
+   * editor shows what it started from. Right after a reset there is nothing to redo either, and
+   * at a dropped reset's result nothing more to undo: the browser's own step would run on text
+   * the reset has changed. Returns whether the step is taken care of here.
+   */
+  function _stepColorReset(el, isUndo) {
+    const list = _colorResets.get(el) || [];
+    const stop = _colorResetStops.get(el);
+    if (!list.length && !stop) return false;
+    const { newest, undone } = _resetEnds(list);
+    const html = el.innerHTML;
+    let r;
+    if (isUndo && newest && !newest.buried && html === newest.after) r = newest;
+    else if (!isUndo && undone && html === undone.before) r = undone;
+    else if (isUndo) return !newest && !!stop && !stop.buried && html === stop.html;
+    else return !undone && !!newest && !newest.editedAfter && html === newest.after;
+    try {
+      if (isUndo) r.undo(); else r.redo();
+    } catch (err) { /* the markup is checked below */ }
+    const target = isUndo ? r.before : r.after;
+    // Should the nodes not have gone back as recorded, the markup still does.
+    if (el.innerHTML !== target) _setHTML(el, target);
+    r.undone = isUndo;
+    const hist = _historyFor(el);
+    if (hist) hist.follow();
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  }
+
+  // A reset made from the keyboard leaves the focus on the picker's button, and Chrome's own undo
+  // reaches into the text from there: the shortcut there takes the reset back too. Only in an
+  // editor's picker (the panel names its editor; account colours use the same picker), and not in
+  // the hex field, where it undoes the typing in the field.
+  document.addEventListener('keydown', (e) => {
+    const t = e.target;
+    const panel = t && t.closest ? t.closest('.color-picker-panel[data-editor]') : null;
+    if (!panel || t.tagName === 'INPUT') return;
+    const el = document.getElementById(panel.dataset.editor);
+    const step = el ? _undoStepOf(e) : null;
+    if (step && _stepColorReset(el, step === 'undo')) e.preventDefault();
+  });
+
   [replyBody, composeBody].forEach((el) => {
     if (!el) return;
     const hist = _historyFor(el);
@@ -5726,12 +5831,75 @@
     // typing, so several lines written without a pause became a single undo
     // step and one Ctrl+Z discarded all of them.
     let idle = null;
-    el.addEventListener('input', () => {
+    // A Ctrl+Z or Ctrl+Y the browser is handling (its keydown below decides about it), and the
+    // markup before a step of the browser's taken without the shortcut (the context menu).
+    let keyStep = false;
+    let menuBefore = null;
+    el.addEventListener('input', (e) => {
       clearTimeout(idle);
+      // An input of the browser's other than its own undo or redo is an edit of the user's own,
+      // after which nothing lies ahead in the history (as in any undo stack), before a quick
+      // Ctrl+Y could step to it. The input events dispatched by script, the history's own steps
+      // among them, are no InputEvents.
+      if (e instanceof InputEvent && !(e.inputType || '').startsWith('history')) hist.dropAhead();
       idle = setTimeout(() => hist.record(), ProtonEditorHistory.IDLE_MS);
     });
 
-    // The shortcut is deliberately NOT intercepted. Letting the browser run
+    // A colour reset (editor-toolbar.js) announces itself before and after. Both states go into
+    // the history, which outlives the popup; the reset's own undo and redo join this editor's
+    // list (above).
+    let resetFrom = null;
+    el.addEventListener('mcpm-scripted-edit', (e) => {
+      clearTimeout(idle);
+      hist.record();
+      const d = e.detail;
+      if (!d || !d.undo) {
+        resetFrom = el.innerHTML;
+        return;
+      }
+      if (resetFrom === null) return;
+      // A new reset: the ones undone before it cannot be redone any more.
+      const list = (_colorResets.get(el) || []).filter((r) => !r.undone);
+      const prev = list[list.length - 1];
+      // One string where the reset starts from the one before's result, as it usually does.
+      const before = prev && prev.after === resetFrom ? prev.after : resetFrom;
+      list.push({ before, after: el.innerHTML, undo: d.undo, redo: d.redo, undone: false, editedAfter: false, buried: false });
+      resetFrom = null;
+      let chars = list.reduce((n, r) => n + r.before.length + r.after.length, 0);
+      while (list.length > 1 && (list.length > MAX_COLOR_RESETS || chars > MAX_COLOR_RESET_CHARS)) {
+        const old = list.shift();
+        chars -= old.before.length + old.after.length;
+        _colorResetStops.set(el, { html: old.after, buried: false });
+      }
+      _colorResets.set(el, list);
+    });
+    // The browser's own input events: the user's edits (Chrome gives the toolbar's commands no
+    // input type at all) and its own undo and redo. The input events dispatched here and by the
+    // toolbar are plain Events, not InputEvents.
+    el.addEventListener('input', (e) => {
+      const list = _colorResets.get(el) || [];
+      const stop = _colorResetStops.get(el);
+      if ((!list.length && !stop) || !(e instanceof InputEvent)) return;
+      const type = e.inputType || '';
+      const { newest } = _resetEnds(list);
+      // What edits lie on: the newest reset still in place, or with every reset undone, the stop.
+      const under = newest || stop;
+      const shows = newest ? newest.after : stop && stop.html;
+      if (type === 'historyUndo' || type === 'historyRedo') {
+        // The browser's undo uncovers it once the markup is back to it; its redo puts an edit
+        // back on top. (An edit typed and deleted again before the undo is not told apart.)
+        if (under) under.buried = type === 'historyRedo' || el.innerHTML !== shows;
+        return;
+      }
+      // An edit: the resets undone so far cannot be redone after it, and the edit lies on top
+      // (its redo, once undone, is the browser's own).
+      if (newest) newest.editedAfter = true;
+      if (under) under.buried = true;
+      _colorResets.set(el, list.filter((r) => !r.undone));
+    });
+
+    // The shortcut is deliberately NOT intercepted (but right after a colour
+    // reset, which the browser cannot undo itself). Letting the browser run
     // its own undo, and only stepping through saved states when it turns out
     // to have done nothing, keeps native behaviour exactly as it was: the
     // word-at-a-time granularity, the caret placement, IME composition. The
@@ -5739,26 +5907,53 @@
     // quietly does nothing once the DOM has been touched by script, the coarse
     // fallback ran INSTEAD of native undo and swallowed whole paragraphs.
     el.addEventListener('keydown', (e) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      const k = (e.key || '').toLowerCase();
-      const isUndo = k === 'z' && !e.shiftKey;
-      const isRedo = (k === 'z' && e.shiftKey) || k === 'y';
-      if (!isUndo && !isRedo) return;
+      const step = _undoStepOf(e);
+      if (!step) return;
+      const isUndo = step === 'undo';
+      // Right after a colour reset: its own undo and redo (_stepColorReset).
+      if (_stepColorReset(el, isUndo)) {
+        e.preventDefault();
+        return;
+      }
       // A pending state would otherwise be recorded mid-undo and become a new
       // branch, discarding everything ahead of the cursor.
       clearTimeout(idle);
       const before = el.innerHTML;
+      keyStep = true;
       // Next turn of the event loop: the browser's own undo has run by then,
       // since it is the synchronous default action for this key.
       setTimeout(() => {
+        keyStep = false;
         // Chrome's own grouping splits "create the text node" from "append to
         // it", so one Ctrl+Z can leave the first character of a line behind.
         // That is native behaviour, measured and deliberately kept: matching
         // Proton's composer would mean replacing native undo outright and
         // taking over caret placement, which is a worse trade.
-        if (el.innerHTML !== before) return; // native handled it
+        if (el.innerHTML !== before) {
+          // Native handled it, and the editor now shows what the history cannot place.
+          hist.moved();
+          return;
+        }
+        // Native changed nothing: its stack was empty, or its steps acted on nodes a script has
+        // replaced since. The history steps.
         if (isUndo) hist.stepBack(); else hist.stepForward();
       }, 0);
+    });
+    // The same when the browser announces its own undo or redo without the shortcut above (the
+    // context menu): its own step taken there is a move for the history only if it changed
+    // something.
+    el.addEventListener('beforeinput', (e) => {
+      if (e.inputType !== 'historyUndo' && e.inputType !== 'historyRedo') return;
+      if (e.cancelable && _stepColorReset(el, e.inputType === 'historyUndo')) {
+        e.preventDefault();
+        return;
+      }
+      if (!keyStep) menuBefore = el.innerHTML;
+    });
+    el.addEventListener('input', (e) => {
+      if (menuBefore === null || !(e instanceof InputEvent) || !(e.inputType || '').startsWith('history')) return;
+      if (el.innerHTML !== menuBefore) hist.moved();
+      menuBefore = null;
     });
   });
 
@@ -6032,6 +6227,7 @@
     chipBcc.clearChips();
     composeSubject.value = '';
     composeBody.textContent = '';
+    _forgetEditorUndo(composeBody);
     composeCcBccRows.classList.add('hidden');
 
     // Populate "From" with accounts
@@ -7638,6 +7834,12 @@
       if (e.key === 'Escape') e.target.blur();
       return;
     }
+    // Nor inside an editor's colour or emoji picker: its buttons take Enter themselves, and a
+    // letter typed there must not archive or delete the open message (Escape closes the picker,
+    // in editor-toolbar.js, before this runs).
+    if (e.target.closest && e.target.closest('.color-picker-panel, .emoji-picker')) return;
+    // On an editor toolbar's buttons the same, but for Escape, which still closes the preview.
+    if (e.key !== 'Escape' && e.target.closest && e.target.closest('.compose-editor-toolbar, .reply-editor-toolbar')) return;
 
     const previewOpen = previewPanel.classList.contains('visible');
     const items = getFlatMessageItems();

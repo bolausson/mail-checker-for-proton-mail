@@ -37,6 +37,8 @@ module.exports = [
         cancelAnimationFrame: 'readonly',
         HTMLElement: 'readonly',
         Event: 'readonly',
+        CustomEvent: 'readonly',
+        InputEvent: 'readonly',
         KeyboardEvent: 'readonly',
         ClipboardEvent: 'readonly',
         DOMParser: 'readonly',

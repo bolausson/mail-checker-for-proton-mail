@@ -45,8 +45,22 @@ const PopupColorPicker = (() => {
     return 0.299 * r + 0.587 * g + 0.114 * b;
   }
 
+  /**
+   * @param {string} initialColor - '#RRGGBB'.
+   * @param {(hex: string) => void} onChange - Called with each colour to apply.
+   * @param {object} [opts]
+   * @param {string} [opts.defaultColor] - The colour the reset button applies (account labels).
+   * @param {() => void} [opts.onReset] - What the reset button does instead of applying
+   *   defaultColor (the mail editor removes the colour from the selected text).
+   * @param {string} [opts.resetLabelKey] - i18n key of the reset button's text.
+   * @param {boolean} [opts.liveHex=true] - Apply each valid code while it is typed. false: only
+   *   on Enter or the preview button, because applying moves the focus out of the hex field
+   *   (the mail editor puts it back into the text).
+   */
   function create(initialColor, onChange, opts) {
-    const defaultColor = (opts && opts.defaultColor) || '#6D4AFF';
+    const o = opts || {};
+    const defaultColor = o.defaultColor || '#6D4AFF';
+    const liveHex = o.liveHex !== false;
     const PRESETS = [
       '#6D4AFF', '#8B5CF6', '#A855F7', '#EC4899', '#F43F5E',
       '#DB3251', '#EF4444', '#EC5E30', '#F59E0B', '#F5A623',
@@ -74,11 +88,18 @@ const PopupColorPicker = (() => {
     hueThumb.className = 'cp-hue-thumb';
     hueBar.appendChild(hueThumb);
 
-    // Preview + hex input row
+    // Preview + hex input row. The preview is a button: it applies the colour it shows.
     const controlRow = document.createElement('div');
     controlRow.className = 'cp-control-row';
-    const preview = document.createElement('div');
+    const preview = document.createElement('button');
+    preview.type = 'button';
     preview.className = 'cp-preview';
+    preview.title = ProtonI18n.t('applyColor');
+    preview.setAttribute('aria-label', preview.title);
+    preview.addEventListener('click', (e) => {
+      e.stopPropagation();
+      onChange(currentHex);
+    });
     const hexInput = document.createElement('input');
     hexInput.className = 'cp-hex-input';
     hexInput.type = 'text';
@@ -92,6 +113,7 @@ const PopupColorPicker = (() => {
     swatches.className = 'cp-swatches';
     for (const c of PRESETS) {
       const sw = document.createElement('button');
+      sw.type = 'button';
       sw.className = 'cp-swatch';
       sw.style.background = c;
       sw.addEventListener('click', (e) => {
@@ -106,10 +128,14 @@ const PopupColorPicker = (() => {
 
     // Reset button
     const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
     resetBtn.className = 'cp-reset';
-    resetBtn.textContent = ProtonI18n.t('resetToDefault');
+    resetBtn.textContent = ProtonI18n.t(o.resetLabelKey || 'resetToDefault');
     resetBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      // Shown disabled by whoever uses the picker (the mail editor, at a bare caret).
+      if (resetBtn.getAttribute('aria-disabled') === 'true') return;
+      if (o.onReset) { o.onReset(); return; }
       const def = defaultColor;
       hsv = hexToHsv(def);
       currentHex = def;
@@ -141,9 +167,10 @@ const PopupColorPicker = (() => {
       _updatePickerUI();
       onChange(currentHex);
     }
+    // No preventDefault on pointerdown: it would stop Chrome from sending the mousedown that the
+    // panel cancels below, the only cancellation that keeps the focus and selection in place.
     area.addEventListener('pointerdown', (e) => {
       e.stopPropagation();
-      e.preventDefault();
       const rect = area.getBoundingClientRect();
       _areaMove(e, rect);
       const onMove = (ev) => { ev.preventDefault(); _areaMove(ev, rect); };
@@ -160,7 +187,6 @@ const PopupColorPicker = (() => {
     }
     hueBar.addEventListener('pointerdown', (e) => {
       e.stopPropagation();
-      e.preventDefault();
       const rect = hueBar.getBoundingClientRect();
       _hueMove(e, rect);
       const onMove = (ev) => { ev.preventDefault(); _hueMove(ev, rect); };
@@ -169,23 +195,46 @@ const PopupColorPicker = (() => {
       document.addEventListener('pointerup', onUp);
     });
 
-    // Hex input
-    hexInput.addEventListener('input', (e) => {
-      let v = e.target.value.trim();
+    // Hex input: a valid code updates the picker as it is typed; it is applied then (liveHex),
+    // or on Enter.
+    function _typedHex() {
+      let v = hexInput.value.trim();
       if (!v.startsWith('#')) v = '#' + v;
-      if (/^#[0-9A-Fa-f]{6}$/.test(v)) {
-        hsv = hexToHsv(v);
-        currentHex = v.toUpperCase();
-        const pureHue = hsvToHex(hsv.h, 1, 1);
-        area.style.background = `linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, ${pureHue})`;
-        cursor.style.left = (hsv.s * 100) + '%';
-        cursor.style.top = ((1 - hsv.v) * 100) + '%';
-        hueThumb.style.left = (hsv.h / 360 * 100) + '%';
-        preview.style.background = currentHex;
-        onChange(currentHex);
-      }
+      return /^#[0-9A-Fa-f]{6}$/.test(v) ? v.toUpperCase() : null;
+    }
+    function _showTyped(v) {
+      hsv = hexToHsv(v);
+      currentHex = v;
+      const pureHue = hsvToHex(hsv.h, 1, 1);
+      area.style.background = `linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, ${pureHue})`;
+      cursor.style.left = (hsv.s * 100) + '%';
+      cursor.style.top = ((1 - hsv.v) * 100) + '%';
+      hueThumb.style.left = (hsv.h / 360 * 100) + '%';
+      preview.style.background = currentHex;
+    }
+    hexInput.addEventListener('input', () => {
+      const v = _typedHex();
+      if (!v) return;
+      _showTyped(v);
+      if (liveHex) onChange(currentHex);
+    });
+    hexInput.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      const v = _typedHex();
+      if (!v) return;
+      _showTyped(v);
+      onChange(currentHex);
     });
     hexInput.addEventListener('click', (e) => e.stopPropagation());
+
+    // A mouse press anywhere in the panel but the hex field must not move the focus or the
+    // selection: the text selected in the mail editor is what every colour applies to. Firefox
+    // moves both on mousedown, even when pointerdown was cancelled, so only the first colour
+    // reached the text. Cancelling mousedown keeps them in place in every browser.
+    panel.addEventListener('mousedown', (e) => {
+      if (e.target !== hexInput) e.preventDefault();
+    });
 
     // Stop clicks inside panel from closing it
     panel.addEventListener('click', (e) => e.stopPropagation());

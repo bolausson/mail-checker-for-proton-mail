@@ -102,7 +102,7 @@ function build(answers, overrides = {}) {
     _senderIconsAllowed: () => false, previewSubject: el(), previewTo: el(), previewLabels: el(), previewActionsEl: el(),
     _updateCanvasButton: noop, calendarInviteEl: el(), isPremium: () => true, _previewModeFor: () => 'html',
     _settings: {}, btnToggleFormat: el(), _getFormatTitle: () => '', _updatePreviewModeIndicator: noop,
-    showPremiumUI: () => true, _setHTML: (t, html) => { t.textContent = html || ''; }, previewBody: el(),
+    showPremiumUI: () => true, _setHTML: (t, html) => { t.textContent = html || ''; }, _forgetEditorUndo: () => {}, previewBody: el(),
     replyText: el('textarea'), replyBody: el(),
     chipForwardTo: chips(), chipReplyCc: chips(), chipReplyBcc: chips(),
     replyCcBccRows: el(), replyFromRow: el(), previewPanel: el(), _updateNavButtons: noop,

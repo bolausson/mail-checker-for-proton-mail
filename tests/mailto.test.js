@@ -568,7 +568,7 @@ describe('the compose window opened for a link', () => {
       replyText: el('textarea'), replyBody: el('div'),
       composeSendOpts: null, composeDriveShare: null, replySendOpts: null, replyDriveShare: null,
       _setHTML: (target, html) => { target.innerHTML = html; },
-      _fillComposeSender: async () => {}, _refreshComposeScribe: () => {}, _showSavedAt: () => {}, _historyFor: () => null,
+      _fillComposeSender: async () => {}, _refreshComposeScribe: () => {}, _showSavedAt: () => {}, _historyFor: () => null, _forgetEditorUndo: () => {},
       _renderComposeAttachments: () => {}, _renderReplyAttachments: () => {}, _updateReplyModeUI: () => {},
       _resolveDraftCidImages: () => {}, _wantReplyFrom: () => {}, console,
     };
