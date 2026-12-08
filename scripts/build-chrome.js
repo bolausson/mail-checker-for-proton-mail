@@ -103,8 +103,8 @@ function transformManifest(src) {
   // protocol_handlers since 157 (undocumented), but there a handler needs an
   // absolute chrome-extension:// template and a web-accessible page, is asked
   // about again after every extension update, can open Windows' default-apps
-  // settings, and cannot replace a web handler such as Proton's own. Left out
-  // by decision (2026-11-28); popup/mailto.html ships unused in this build.
+  // settings, and cannot replace a web handler such as Proton's own. So it is
+  // left out here; popup/mailto.html ships unused in this build.
   delete mv3.protocol_handlers;
 
   // Chrome MV3 minimum: 121 (chrome.* APIs return promises, so the
@@ -285,8 +285,8 @@ function crxVersion(name) {
 
 /**
  * Remove the CRX files of earlier versions this build left in `dir`, so the
- * repo folder holds only the current one (owner, 2026-12-05: every release is
- * on GitHub and in the stores). Only names this build writes are touched,
+ * repo folder holds only the current one (every release is on GitHub and in
+ * the stores). Only names this build writes are touched,
  * and only older versions: a newer package (one kept for a release retry
  * while an older checkout is built) stays. Returns the names removed.
  */

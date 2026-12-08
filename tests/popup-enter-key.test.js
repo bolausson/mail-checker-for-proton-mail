@@ -11,7 +11,11 @@
  * selection; the selection stays on its message when the list is rebuilt,
  * where its old row would open another message; and the reply's Send runs
  * once while a send is under way (Enter and key repeat reach it now, and
- * pointer-events: none never stopped a key).
+ * pointer-events: none never stopped a key). And r in an open message presses
+ * Reply, which opens the reply editor: the editor stays closed behind its mode
+ * buttons until one is chosen, r only focused it, and a closed editor takes no
+ * focus, so r did nothing. Through the button, r waits as the button does
+ * while it is greyed out (the message not loaded yet).
  *
  * The real keydown handler and functions are lifted out of popup.js and run
  * in jsdom; whatever else they call is a recording stand-in (the technique of
@@ -32,6 +36,13 @@ const HANDLER = (() => {
   if (start === -1 || end === -1) throw new Error('keydown handler not found');
   return POPUP.slice(start, end + 6);
 })();
+/** The Reply button's own click listener, as popup.js registers it. */
+const REPLY_LISTENER = (() => {
+  const start = POPUP.indexOf("  btnReplyMode.addEventListener('click', () => {");
+  const end = POPUP.indexOf(NL + '  });' + NL, start);
+  if (start === -1 || end === -1) throw new Error('Reply button listener not found');
+  return POPUP.slice(start, end + 6);
+})();
 
 /** `function name(...) { ... }` out of popup.js. */
 function lift(name) {
@@ -45,10 +56,12 @@ function lift(name) {
   throw new Error('unbalanced braces reading ' + name);
 }
 
-/** A page with the handler wired up. `selected`: what getFocusedMessage answers. */
-function page({ selected = null } = {}) {
+/** A page with the handler wired up. `selected`: what getFocusedMessage answers;
+ *  `extra(w, calls)`: more real values for the handler's scope; `listeners`:
+ *  more of popup.js's own listener code to run in it. */
+function page({ selected = null, extra = null, listeners = '' } = {}) {
   const dom = new JSDOM('<!doctype html><body><button id="refresh">Refresh</button><a id="link" href="https://example.org/">Help</a>'
-    + '<div id="plain">text</div></body>');
+    + '<div id="plain">text</div><textarea id="reply-text"></textarea><div id="reply-body" contenteditable="true"></div></body>');
   const w = dom.window;
   const calls = [];
   const stub = (name) => new Proxy(function () {}, {
@@ -63,12 +76,13 @@ function page({ selected = null } = {}) {
     _blurFocusedControl: new w.Function('document', lift('_blurFocusedControl') + '; return _blurFocusedControl;')(w.document),
     setFocusedIndex: (i) => calls.push('setFocusedIndex:' + i),
     _focusedIndex: 0,
+    ...(extra ? extra(w, calls) : {}),
   };
   const scope = new Proxy({}, {
     has: () => true,
     get: (t, k) => (k === Symbol.unscopables ? undefined : k in real ? real[k] : k in w ? w[k] : stub(String(k))),
   });
-  new w.Function('scope', 'with (scope) {' + HANDLER + '}')(scope);
+  new w.Function('scope', 'with (scope) {' + HANDLER + NL + listeners + '}')(scope);
   const press = (el, key) => {
     calls.length = 0;
     const ev = new w.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
@@ -109,6 +123,72 @@ describe('Enter in the popup', () => {
       expect(p.w.document.activeElement).toBe(p.w.document.body);
       expect(p.press(p.w.document.activeElement, 'Enter').calls).toEqual(['openPreview:m1']);
     }
+  });
+});
+
+describe('r in an open message', () => {
+  /** A message open, with the Reply button and its own click listener. `open`: the reply
+   *  editor is open; `pro`: requirePremium's answer; `loading`: Reply still greyed out (the
+   *  message, or the account's addresses, still loading, or the load failed); `composing`:
+   *  a new message covers the preview. */
+  function opened({ open = false, pro = true, format = 'plaintext', loading = false, composing = false } = {}) {
+    return page({
+      listeners: REPLY_LISTENER,
+      extra: (w, calls) => {
+        const previewPanel = w.document.createElement('div');
+        previewPanel.className = 'visible';
+        const btnReplyMode = w.document.body.appendChild(w.document.createElement('button'));
+        btnReplyMode.disabled = loading;
+        const composePanel = w.document.createElement('div');
+        composePanel.className = composing ? '' : 'hidden';
+        return {
+          previewPanel, btnReplyMode, composePanel,
+          _replyEditorOpen: open,
+          _settings: { replyFormat: format },
+          replyText: w.document.getElementById('reply-text'),
+          replyBody: w.document.getElementById('reply-body'),
+          requirePremium: (k) => { calls.push('requirePremium:' + k); return pro; },
+          _handleReplyModeClick: (m) => calls.push('_handleReplyModeClick:' + m),
+        };
+      },
+    });
+  }
+
+  it('presses Reply, which opens the closed editor in reply mode', () => {
+    const p = opened();
+    expect(p.press(p.w.document.body, 'r')).toEqual({ prevented: true, calls: ['requirePremium:reply', '_handleReplyModeClick:reply'] });
+  });
+
+  it('on the free plan Reply asks for Pro and opens nothing', () => {
+    const p = opened({ pro: false });
+    expect(p.press(p.w.document.body, 'r')).toEqual({ prevented: true, calls: ['requirePremium:reply'] });
+  });
+
+  it('while Reply is greyed out (the message still loading, or it failed to load) opens nothing', () => {
+    const p = opened({ loading: true });
+    expect(p.press(p.w.document.body, 'r')).toEqual({ prevented: true, calls: [] });
+  });
+
+  it('with the editor open puts the cursor in it and leaves it open', () => {
+    for (const [format, id] of [['plaintext', 'reply-text'], ['html', 'reply-body']]) {
+      const p = opened({ open: true, format });
+      expect(p.press(p.w.document.body, 'r')).toEqual({ prevented: true, calls: [] });
+      expect(p.w.document.activeElement.id).toBe(id);
+    }
+  });
+
+  it('while a new message covers the preview does nothing, open editor or not', () => {
+    for (const open of [false, true]) {
+      const p = opened({ open, composing: true });
+      p.$('refresh').focus();
+      expect(p.press(p.$('refresh'), 'r')).toEqual({ prevented: false, calls: [] });
+      expect(p.w.document.activeElement.id).toBe('refresh');
+    }
+  });
+
+  it('with no message open is left alone', () => {
+    const p = page();
+    expect(p.press(p.w.document.body, 'r')).toEqual({ prevented: false, calls: [] });
   });
 });
 

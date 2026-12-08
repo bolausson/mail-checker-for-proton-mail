@@ -121,6 +121,36 @@ describe('the pages\' placeholders', () => {
     expect(untranslated).toEqual([]);
     expect(missing).toEqual([]);
   });
+
+  // The quiet-rule fields get their example values from options.js: the
+  // address and regex ones read the same in every language, the two words are
+  // translated.
+  it('the quiet-rule fields\' word examples are translated, the address and regex ones stay as they are', () => {
+    const js = read('options', 'options.js');
+    const at = js.indexOf('const QUIET_FIELDS = [');
+    const block = js.slice(at, js.indexOf('];', at));
+    const keys = [...block.matchAll(/placeholderKey: '([^']+)'/g)].map((m) => m[1]);
+    expect(keys).toEqual(['quietRuleFromNamePlaceholder', 'quietRuleBodyPlaceholder']);
+    expect([...block.matchAll(/placeholder: '([^']+)'/g)].map((m) => m[1]))
+      .toEqual(['@newsletter.shop.com', 'alias+shop@proton.me', '^\\\\[Jira\\\\]']);
+    expect(js).toContain('input.placeholder = f.placeholderKey ? ProtonI18n.t(f.placeholderKey) : f.placeholder;');
+    for (const loc of locales) {
+      for (const key of keys) expect(strings[loc][key], loc + ' ' + key).not.toBe(strings.en[key]);
+    }
+  });
+
+  // The body field takes a regular expression, matched without regard to case:
+  // its example is a word as it is written, and the examples line above the
+  // rules names the same word.
+  it('the body example is a plain lowercase word, the one the examples line names', () => {
+    for (const loc of [...locales, 'en']) {
+      const word = strings[loc].quietRuleBodyPlaceholder;
+      expect(word, loc).not.toMatch(/[.*+?^${}()|[\]\\/]/);
+      expect(word, loc).toBe(word.toLowerCase());
+      expect(strings[loc].quietRulesExamples.includes(word), loc).toBe(true);
+      if (loc !== 'en') expect(strings[loc].quietRulesExamples, loc).not.toContain('unsubscribe');
+    }
+  });
 });
 
 describe('license strings', () => {

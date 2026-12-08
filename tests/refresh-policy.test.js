@@ -1,7 +1,7 @@
 /**
  * When the extension refreshes its Proton session, and when it must NOT.
  *
- * Background, from a user diagnostic on 2026-08-13 (33 h, one account):
+ * Background, from a diagnostic log (33 h, one account):
  * ZERO 401s in the whole capture, all 52 refreshes fired by an MV3 cold start,
  * the minimum gap pinned at exactly the throttle floor, and a 10.5 h stretch
  * with no refresh at all during which 48 API calls returned 200. The access

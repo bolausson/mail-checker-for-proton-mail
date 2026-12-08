@@ -27,8 +27,8 @@
  *     that sender until the entry ran out. An answer is kept for 5 minutes
  *     (SENDER_KEY_CACHE_MS, the default of Proton's verificationPreferences.ts;
  *     Proton Mail itself looks a sender up afresh at each open), and a
- *     negative age counts as expired (MC-006).
- *  8. The dead getCalendarKeys export is gone (MC-039).
+ *     negative age counts as expired.
+ *  8. The dead getCalendarKeys export is gone.
  *
  * The functions are lifted out of the real sources and run with injected
  * dependencies (same pattern as cold-start-keys.test.js); the sign-in runs

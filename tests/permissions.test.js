@@ -131,7 +131,7 @@ describe('the CSP override is armed for the CAPTCHA flow only', () => {
 
   // Two call sites, both of which frame Proton's verification page: the
   // sign-in request's CAPTCHA, and the new session's user lookup Proton wants
-  // verified (ownership by email or SMS, MC-083).
+  // verified (ownership by email or SMS).
   it('exactly two call sites ask for it', () => {
     const armed = BG.match(/_setPendingLogin\([^)]*needsCspOverride[^)]*\)/g) || [];
     expect(armed).toHaveLength(2);

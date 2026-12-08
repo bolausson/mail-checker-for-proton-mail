@@ -34,6 +34,40 @@
   const _isFirefox = typeof cloneInto !== 'undefined' &&
     typeof window.wrappedJSObject !== 'undefined';
 
+  // This page's own texts. It runs on account.proton.me without our
+  // translations: the background sends them in the user's language
+  // (VERIFY_PAGE_TEXTS, page 'fido2'), English until they arrive.
+  const texts = {
+    securityKeyVerification: 'Security Key Verification',
+    fido2TouchToSignIn: 'Touch your security key to sign in…',
+    fido2TryAgain: 'Try again',
+    fido2Close: 'Close',
+    fido2NoConnection: 'Could not connect to the extension. Try signing in again.',
+    fido2NoChallenge: 'No security key challenge available. Try signing in again.',
+    fido2CancelledOrTimedOut: 'Verification was cancelled or timed out.',
+    fido2KeyNotRegistered: 'This key is not registered for this account.',
+    fido2UnknownError: 'Unknown error',
+    fido2NoCredential: 'No credential received.',
+    verifying: 'Verifying...',
+    fido2Failed: 'Security key verification failed',
+    fido2ContinueInNewTab: 'Security key verified. Continue in the new tab to finish signing in.',
+    fido2MailboxPasswordNext: 'Security key verified. Open the extension popup to enter your mailbox password.',
+    fido2SignedIn: 'Signed in successfully! This tab will close…',
+  };
+  // The status on screen, so it can be shown again in the user's language when
+  // the texts arrive after it: one of ours by key (with a detail after a colon),
+  // or, without a key, a text as it came (the background's, or the browser's).
+  let shown = null;
+  Promise.resolve()
+    .then(() => browser.runtime.sendMessage({ type: 'VERIFY_PAGE_TEXTS', page: 'fido2' }))
+    .then((reply) => {
+      const got = reply && reply.texts;
+      if (!got) return;
+      for (const key of Object.keys(texts)) if (typeof got[key] === 'string' && got[key]) texts[key] = got[key];
+      applyTexts();
+    })
+    .catch(() => { /* extension reloading: English stays */ });
+
   // --- Phase 1: Block page scripts and take over the DOM ---
   //
   // Firefox: we own the page. beforescriptexecute prevents Proton's React
@@ -81,9 +115,9 @@
     card.className = 'card';
     const els = [
       ['div', 'icon',    { id: 'icon',    text: '\u{1F511}' }],
-      ['div', 'title',   { text: 'Security Key Verification' }],
+      ['div', 'title',   { id: 'fido2-title', text: texts.securityKeyVerification }],
       ['div', 'spinner', { id: 'spinner' }],
-      ['div', 'status',  { id: 'status', text: 'Touch your security key to sign in\u2026' }],
+      ['div', 'status',  { id: 'status', text: texts.fido2TouchToSignIn }],
     ];
     for (const [tag, cls, opt] of els) {
       const el = document.createElement(tag);
@@ -93,12 +127,12 @@
       card.appendChild(el);
     }
     const actions = document.createElement('div');
-    for (const [id, label, handler] of [
-      ['btn-retry', 'Try again', () => startFIDO2()],
-      ['btn-close', 'Close',     () => closeThisTab()],
+    for (const [id, key, handler] of [
+      ['btn-retry', 'fido2TryAgain', () => startFIDO2()],
+      ['btn-close', 'fido2Close',    () => closeThisTab()],
     ]) {
       const btn = document.createElement('button');
-      btn.id = id; btn.className = 'btn hidden'; btn.textContent = label;
+      btn.id = id; btn.className = 'btn hidden'; btn.textContent = texts[key];
       btn.addEventListener('click', handler);
       actions.appendChild(btn);
     }
@@ -130,7 +164,6 @@
   // Firefox: full DOM takeover (page scripts already blocked via
   // beforescriptexecute, so this is safe).
   function renderUIFirefox() {
-    document.title = 'Security Key Verification';
     const css = document.createElement('style');
     css.textContent =
       '* { margin: 0; padding: 0; box-sizing: border-box; }' +
@@ -153,6 +186,8 @@
       '.btn:hover { background: #555; }' +
       '.hidden { display: none !important; }';
     document.head.replaceChildren(css);
+    // After the head is replaced, which takes its <title> with it.
+    document.title = texts.securityKeyVerification;
     document.body.replaceChildren(_buildCard());
   }
 
@@ -160,7 +195,18 @@
   // the document. Lets Proton's React bundle proceed undisturbed so
   // chrome.scripting.executeScript can reach the main frame later.
   function renderUIChrome() {
-    document.title = 'Security Key Verification';
+    document.title = texts.securityKeyVerification;
+    // Proton's page keeps running under the card, and its sign-in page sets
+    // its own title when it renders: ours goes back while the card is up.
+    // Compared as document.title reads it back (ASCII whitespace collapsed and
+    // trimmed), or a title with a double space would never match and the
+    // resets would never end; and only so often, in case another writer keeps
+    // setting its own.
+    const ownTitle = () => texts.securityKeyVerification.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '');
+    let resets = 0;
+    new MutationObserver(() => {
+      if (document.title !== ownTitle() && resets++ < 50) document.title = ownTitle();
+    }).observe(document.head, { childList: true, subtree: true, characterData: true });
     const style = document.createElement('style');
     style.id = '__pmc-fido2-style';
     style.textContent = _CARD_CSS;
@@ -178,14 +224,35 @@
     if (el) { el.textContent = text; el.className = 'status' + (type ? ' ' + type : ''); }
   }
 
+  /** Show a status: ours by `key` (with `detail` after a colon), or with no
+   *  key `detail` as it is. */
+  function say(key, type, detail) {
+    shown = { key, type, detail };
+    setStatus(key ? texts[key] + (detail ? ': ' + detail : '') : detail, type);
+  }
+
+  // The texts arrived in the user's language: the page, if it is up already,
+  // and its status with them. Before it is up it renders with them.
+  function applyTexts() {
+    const title = document.getElementById('fido2-title');
+    if (!title) return;
+    document.title = texts.securityKeyVerification;
+    title.textContent = texts.securityKeyVerification;
+    for (const [id, key] of [['btn-retry', 'fido2TryAgain'], ['btn-close', 'fido2Close']]) {
+      const btn = document.getElementById(id);
+      if (btn) btn.textContent = texts[key];
+    }
+    if (shown) say(shown.key, shown.type, shown.detail);
+  }
+
   function show(id, visible) {
     const el = document.getElementById(id);
     if (el) el.classList.toggle('hidden', !visible);
   }
 
-  function showError(msg) {
+  function showError(key, detail) {
     show('spinner', false);
-    setStatus(msg, 'error');
+    say(key, 'error', detail);
     show('btn-retry', true);
     show('btn-close', true);
   }
@@ -193,7 +260,7 @@
   // --- Phase 3: WebAuthn ceremony ---
 
   async function startFIDO2() {
-    setStatus('Touch your security key to sign in\u2026');
+    say('fido2TouchToSignIn');
     show('spinner', true);
     show('btn-retry', false);
     show('btn-close', false);
@@ -203,10 +270,10 @@
     try {
       fido2Options = await browser.runtime.sendMessage({ type: 'GET_FIDO2_OPTIONS' });
     } catch (_) {
-      return showError('Could not connect to extension. Try logging in again.');
+      return showError('fido2NoConnection');
     }
     if (!fido2Options || !fido2Options.AuthenticationOptions) {
-      return showError('No security key challenge available. Try logging in again.');
+      return showError('fido2NoChallenge');
     }
 
     // 2. Build WebAuthn request options
@@ -235,11 +302,11 @@
         ? await callWebAuthnFirefox(opts)
         : await callWebAuthnChrome(opts);
     } catch (err) {
-      if (err.name === 'NotAllowedError') return showError('Verification was cancelled or timed out.');
-      if (err.name === 'InvalidStateError') return showError('This key is not registered for this account.');
-      return showError(err.name + ': ' + (err.message || 'Unknown error'));
+      if (err.name === 'NotAllowedError') return showError('fido2CancelledOrTimedOut');
+      if (err.name === 'InvalidStateError') return showError('fido2KeyNotRegistered');
+      return showError(null, err.name + ': ' + (err.message || texts.fido2UnknownError));
     }
-    if (!credential || !credential.rawId) return showError('No credential received.');
+    if (!credential || !credential.rawId) return showError('fido2NoCredential');
 
     // 4. Convert response to Proton API format:
     //    ClientData, AuthenticatorData, Signature → base64 strings
@@ -254,7 +321,7 @@
     };
 
     // 5. Send credential to background for API submission
-    setStatus('Verifying\u2026');
+    say('verifying');
     let result;
     try {
       result = await browser.runtime.sendMessage({
@@ -268,12 +335,12 @@
       // could not work, and Close reopens the popup on its normal view. The
       // session-limit text tells the user to sign in again from there.
       if (result && result.error) {
-        showError(result.errorText || ('Authentication failed: ' + result.error));
+        if (result.errorText) showError(null, result.errorText); else showError('fido2Failed', result.error);
         if (result.errorText) show('btn-retry', false);
         return;
       }
     } catch (e) {
-      return showError('Failed: ' + e.message);
+      return showError('fido2Failed', e.message);
     }
 
     // 6. Success, but two-password accounts still need a mailbox password
@@ -283,17 +350,18 @@
       // Proton wants the new session verified (a code by email or SMS): the
       // background has opened the verification tab, which finishes the
       // sign-in and reopens the popup. This tab steps aside for it. The text
-      // comes from the background in the user's language (English without).
-      setStatus((typeof result.text === 'string' && result.text) ||
-        'Security key verified. Continue in the new tab to finish signing in.', 'success');
+      // comes from the background in the user's language; without one, the
+      // page's own (in the user's language once VERIFY_PAGE_TEXTS has answered).
+      if (typeof result.text === 'string' && result.text) say(null, 'success', result.text);
+      else say('fido2ContinueInNewTab', 'success');
       setTimeout(() => {
         try { browser.runtime.sendMessage({ type: 'CLOSE_THIS_TAB', reopenPopup: false }); } catch (_) {}
       }, 2500);
     } else if (result && result.needsMailboxPassword) {
-      setStatus('Security key verified. Open the extension popup to enter your mailbox password.', 'success');
+      say('fido2MailboxPasswordNext', 'success');
       setTimeout(closeThisTab, 2500);
     } else {
-      setStatus('Signed in successfully! This tab will close\u2026', 'success');
+      say('fido2SignedIn', 'success');
       setTimeout(closeThisTab, 1500);
     }
   }

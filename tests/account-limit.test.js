@@ -2,7 +2,7 @@
  * Tests for ProtonAccountLimit (lib/account-limit.js): the free-tier
  * "one account" rule.
  *
- * The bug these lock down (reported 2026-07-27): the ADD_ACCOUNT gate refused
+ * The bug these lock down: the ADD_ACCOUNT gate refused
  * any login once `accounts.length >= 1`. When a session expired the account
  * stayed in the list awaiting re-login, so a free user pressing "Sign in" on
  * the session-expired banner got PREMIUM_REQUIRED, permanently locked out of

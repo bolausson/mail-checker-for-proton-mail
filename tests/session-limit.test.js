@@ -111,9 +111,9 @@ describe('the security-key page', () => {
     expect(after.buttons).toEqual({ retry: false, close: true });
   });
 
-  it('keeps its English prefix and Try again for any other failure', async () => {
+  it('keeps its own prefix (English here: no texts arrived) and Try again for any other failure', async () => {
     const after = await statusAfter({ error: 'Incorrect code' });
-    expect(after.text).toBe('Authentication failed: Incorrect code');
+    expect(after.text).toBe('Security key verification failed: Incorrect code');
     expect(after.buttons).toEqual({ retry: true, close: true });
   });
 });

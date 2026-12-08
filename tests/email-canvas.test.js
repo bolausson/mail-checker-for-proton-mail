@@ -9,7 +9,7 @@
  * exactly what happened with mail composed in web.de/Outlook, which wraps
  * pasted text in <span style="background-color:#ffffff">. The old check
  * scanned body's children AND grandchildren for any background and counted
- * that span as the page canvas (reported 2026-07-25).
+ * that span as the page canvas.
  *
  * These tests run in a real DOM (jsdom) so the structure under test is the one
  * DOMParser actually produces, mirroring _buildEmailDocument's contract:

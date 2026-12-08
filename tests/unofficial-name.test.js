@@ -1,8 +1,8 @@
 /**
  * "(unofficial)" next to the name.
  *
- * Proton's support, after checking with their legal team, recommended that an
- * app that is not Proton's add "(unofficial)" next to its name. It belongs to
+ * An app that is not Proton's adds "(unofficial)" next to its name, as Proton
+ * recommends. It belongs to
  * the name wherever the name stands as a title: the extension name the
  * browsers and the stores show, the toolbar button's own title, the name
  * Firefox offers for mailto: links, the popup header and the settings page.

@@ -510,6 +510,8 @@ describe('a reply to a message read while open survives the popup closing', () =
       chipForwardTo: chip(), chipReplyCc: chip(), chipReplyBcc: chip(),
       replySendOpts: null, replyDriveShare: null,
       _draftReplyBody: () => '<p>my reply</p>',
+      // "my reply" is work: stored as such (untouched: false), restored as such.
+      _replyHasUnsentContent: () => true,
       _historyFor: () => null,
       _forgetEditorUndo: () => {},
       _noteDraftSave: () => {},
@@ -543,6 +545,7 @@ describe('a reply to a message read while open survives the popup closing', () =
     const state = {
       _restoringDraft: false,
       _draftId: '',
+      _handedOffId: '',
       _replyEditorOpen: true,
       _replyMode: 'reply',
       _replyAttachments: [],

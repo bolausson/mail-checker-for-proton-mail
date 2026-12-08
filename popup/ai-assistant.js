@@ -256,8 +256,8 @@ const PopupScribe = (() => {
       if (res && res.error === 'ABORTED') { closeOpen(); return; } // user cancelled, no error UI
       _renderError(resultEl, res || {}, t, ctx.locale);
       // A failure another try can mend: Retry runs the same action with the
-      // same topic, which the user would otherwise have to type again (owner,
-      // 2026-12-05), a rate limit included, once its wait is over. Not for a
+      // same topic, which the user would otherwise have to type again, a rate
+      // limit included, once its wait is over. Not for a
       // refusal or a setting, which a retry cannot change.
       if (RETRYABLE.has((res && res.error) || 'GENERATION_FAIL')) {
         _setHtml(footEl, '<button type="button" class="scribe-btn-primary scribe-retry">' + _esc(t('retry')) + '</button>');

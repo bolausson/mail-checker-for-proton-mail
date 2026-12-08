@@ -850,7 +850,7 @@ const ProtonAIAssistant = (() => {
     const finish = _finishWord(choice.finish_reason);
     if (finish === 'content_filter') return { fail: 'HARMFUL', finish };
     // Cut off at the model's length limit: an answer that ends mid-sentence
-    // is never handed back, and the user is told why (owner, 2026-12-05).
+    // is never handed back, and the user is told why.
     if (finish === 'length') return { fail: 'ANSWER_TOO_LONG', finish };
     const delta = choice.delta && typeof choice.delta === 'object' ? choice.delta : null;
     // Reasoning text sits in fields of its own and is never read.
@@ -1737,9 +1737,9 @@ const ProtonAIAssistant = (() => {
    * "Retry-After: 0" alike, which look the same here because the transport
    * keeps only a positive value. A 429 that carries Proton's code 2028 (the
    * account's usage allowance is spent) is never retried: Proton's Lumo app
-   * marks that code not retryable (applications/lumo errorAnalyzer), and the
-   * owner confirmed it shows as rate limited with no automatic retry
-   * (MC-020). A 429 without that code may still be the same thing; then the
+   * marks that code not retryable (applications/lumo errorAnalyzer), so it
+   * shows as rate limited at once, with no automatic retry. A 429 without
+   * that code may still be the same thing; then the
    * retry most likely meets another 429, and the user hears RATE_LIMITED
    * about a second later than without it.
    */

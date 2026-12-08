@@ -556,11 +556,12 @@ describe('every way into a reply goes through the three buttons', () => {
     }
   });
 
-  it('the r shortcut and a restored draft never pre-fill', () => {
+  it('the r shortcut presses the Reply button itself, so it waits while the button does; a restored draft never pre-fills', () => {
     const at = SRC.indexOf("case 'r':");
     expect(at).toBeGreaterThan(-1);
     const block = SRC.slice(at, SRC.indexOf('break;', at));
     expect(block).not.toMatch(/_prefillReplyRecipients|_handleReplyModeClick/);
+    expect(block).toMatch(/if \(!_replyEditorOpen\) btnReplyMode\.click\(\);/);
     expect(lift('_restoreDraft')).not.toMatch(/_prefillReplyRecipients/);
   });
 

@@ -69,13 +69,20 @@
   // translations: the background sends them in the user's language
   // (VERIFY_PAGE_TEXTS), English until they arrive.
   const texts = {
+    verifyTitle: 'Human Verification',
     verifyDescription: 'Complete the verification below to sign in.',
     verifyNextStep: 'One more step: Proton asks you to confirm it is you.',
     verifyLoadFailed: 'The verification could not load.',
     verifyLoadAgain: 'Load it again',
     verifyCancelled: 'Sign-in cancelled. Sign in again from the extension.',
     verifyUnknownReply: 'Login failed. Sign in again from the extension.',
+    verifySigningIn: 'Verification complete, signing in...',
+    verifySignedIn: 'Login successful! Returning to the extension...',
+    verifyContinueInPopup: 'Continue in the extension popup...',
+    loginFailed: 'Login failed',
   };
+  // The tab's title: the heading, then the extension's name, which stays as it is.
+  const pageTitle = () => texts.verifyTitle + ': Mail Checker for Proton Mail (unofficial)';
   let applyTexts = () => {};
   Promise.resolve()
     .then(() => browser.runtime.sendMessage({ type: 'VERIFY_PAGE_TEXTS' }))
@@ -96,8 +103,6 @@
     window.stop();
 
     // Replace page content
-    document.title = 'Human Verification: Mail Checker for Proton Mail (unofficial)';
-
     const style = document.createElement('style');
     style.textContent = `
       * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -115,15 +120,22 @@
       .error { color: #DC3545; }
     `;
     document.head.replaceChildren(style);
+    // After the head is replaced, which takes its <title> with it: set before,
+    // the tab showed the address unless the texts arrived later still.
+    document.title = pageTitle();
 
     const container = document.createElement('div');
     container.className = 'container';
     const h1 = document.createElement('h1');
-    h1.textContent = 'Human Verification';
+    h1.textContent = texts.verifyTitle;
     const desc = document.createElement('p');
     desc.className = 'desc';
     desc.textContent = texts.verifyDescription;
-    applyTexts = () => { desc.textContent = texts.verifyDescription; };
+    applyTexts = () => {
+      document.title = pageTitle();
+      h1.textContent = texts.verifyTitle;
+      desc.textContent = texts.verifyDescription;
+    };
     const frameWrap = document.createElement('div');
     frameWrap.className = 'frame-wrap';
     const iframe = document.createElement('iframe');
@@ -222,7 +234,7 @@
       stopKeepAlive();
 
       const status = document.getElementById('status');
-      status.textContent = 'Verification complete, signing in...';
+      status.textContent = texts.verifySigningIn;
       status.className = 'success';
 
       iframe.style.opacity = '0.5';
@@ -258,11 +270,11 @@
         };
 
         if (result && result.success) {
-          status.textContent = 'Login successful! Returning to extension...';
+          status.textContent = texts.verifySignedIn;
           status.className = 'success';
           closeAndReopen();
         } else if (result && (result.needs2FA || result.needsMailboxPassword)) {
-          status.textContent = 'Continue in the extension popup...';
+          status.textContent = texts.verifyContinueInPopup;
           status.className = 'success';
           closeAndReopen();
         } else if (result && result.error) {
@@ -272,15 +284,15 @@
           // ours in the user's language, followed where there is one by the
           // reason as Proton or the browser gave it.
           status.className = 'error';
-          status.textContent = result.errorText || ('Login failed: ' + result.error);
+          status.textContent = result.errorText || (texts.loginFailed + ': ' + result.error);
         } else {
           // An answer this page does not know: never "signing in" for good,
-          // the way an unknown answer left it before (MC-083).
+          // the way an unknown answer left it before.
           status.className = 'error';
           status.textContent = texts.verifyUnknownReply;
         }
       } catch (err) {
-        status.textContent = 'Error: ' + err.message;
+        status.textContent = texts.loginFailed + ': ' + err.message;
         status.className = 'error';
       }
     });

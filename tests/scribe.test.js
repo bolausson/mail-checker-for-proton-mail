@@ -2340,8 +2340,8 @@ describe('error mapping', () => {
     });
 
     // Code 2028 says the account's usage allowance is spent: Proton's Lumo
-    // app marks it not retryable, and the owner confirmed no automatic retry
-    // for it (MC-020). A second call would get the answer, so a retry cannot hide.
+    // app marks it not retryable, so it gets no automatic retry. A second
+    // call would get the answer, so a retry cannot hide.
     it.each([
       ['in the error code, no Retry-After', () => apiError(429, 2028, { body: { Code: 2028 } })],
       ['in the error code, a short Retry-After', () => apiError(429, 2028, { retryAfterSec: 2, body: { Code: 2028 } })],

@@ -269,7 +269,7 @@ describe('the popup knows which mail the editor holds', () => {
 
   it('the picker and Drive carry the id; both pick-ups ask with it', () => {
     expect(lift(POPUP, '_openFilePicker')).toMatch(/_saveDraft\(\);\s*browser\.tabs\.create\(\{ url: browser\.runtime\.getURL\('popup\/filepicker\.html'\) \+ '\?draft=' \+ _ensureDraftId\(\) \}\);/);
-    expect(lift(POPUP, '_startDriveShare')).toMatch(/type: 'DRIVE_START_UPLOAD', accountId, options: \{ \.\.\.options, draftId: _ensureDraftId\(\) \}/);
+    expect(lift(POPUP, '_startDriveShare')).toMatch(/const startedFor = _ensureDraftId\(\);[\s\S]*?type: 'DRIVE_START_UPLOAD', accountId, options: \{ \.\.\.options, draftId: startedFor \}/);
     expect(lift(POPUP, '_pickUpPendingAttachments')).toMatch(/\{ type: 'TAKE_PENDING_ATTACHMENTS', draftId: _draftId, strict \}/);
     expect(lift(POPUP, '_pickUpPendingDriveLinks')).toMatch(/\{ type: 'TAKE_PENDING_DRIVE_LINKS', draftId: _draftId, strict \}/);
     expect(PICKER).toMatch(/const draftId = urlParams\.get\('draft'\) \|\| '';/);

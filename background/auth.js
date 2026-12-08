@@ -679,10 +679,10 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
       throw e;
     }
 
-    // Find salt for the primary key we can actually read. A post-quantum
-    // account has two primary user keys, a v4 and a v6, and the v6 one is
-    // unreadable here; deriving from its salt would produce a key password
-    // that unlocks nothing. See docs/pqc-readiness.md.
+    // Find the salt of a primary key we can actually read. A post-quantum
+    // account has two primary user keys, a v4 and a v6; a key in an algorithm
+    // the bundled OpenPGP.js does not implement could not be unlocked with
+    // any key password, so selectUsableKey (lib/pqc-detect.js) passes it over.
     const selection = ProtonPqc.selectUsableKey(user.Keys);
     if (selection.allUnsupported) {
       const e = new Error('Account uses post-quantum keys this version cannot read');

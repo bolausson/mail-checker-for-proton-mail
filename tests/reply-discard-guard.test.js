@@ -113,7 +113,16 @@ describe('the guard is wired where it has to be, not on one button', () => {
     // Moving the guard into closePreview while leaving the original on the X
     // button made it prompt twice for the same reply.
     const calls = SRC.match(/(?<!function )_replyHasUnsentContent\(\)/g) || [];
-    expect(calls.length).toBe(1); // only inside _confirmLeavingReply
+    // Inside _confirmLeavingReply, which asks; in _handleReplyModeClick, where
+    // it only decides what happens to a reply its button hides; and in
+    // _saveDraft, which notes it in the stored draft. Only the first asks.
+    expect(calls.length).toBe(3);
+    for (const name of ['_confirmLeavingReply', '_handleReplyModeClick', '_saveDraft']) {
+      expect(lift(name), name).toMatch(/_replyHasUnsentContent\(\)/);
+    }
+    for (const name of ['_handleReplyModeClick', '_saveDraft']) {
+      expect(lift(name), name).not.toMatch(/ProtonDialog|_confirmLeavingReply/);
+    }
     // The X and Escape: the stored reply goes inside closePreview (_leftReply),
     // so neither drops a draft that is not the open reply's.
     expect(SRC.match(/if \(await closePreview\(\)\) _linkWindowDone\(\);/g)).toHaveLength(2);
@@ -164,7 +173,7 @@ describe('a reply the user left drops its stored draft, on every way out', () =>
     const base = JSON.stringify([[baseRecipients, ''], [[], ''], [[], '']]);
     const src = 'const { ' + Object.keys(env).join(', ') + ' } = __env;\n'
       + 'let _selectedMsg = ' + (shown ? "{ ID: 'M', _accountId: 'a' }" : 'null') + ', _readWhileOpenId = null, _replyAttachments = [], _restoringDraft = ' + restoring + ','
-      + ' _replyEditorOpen = ' + replyOpen + ", _replyBaseline = '<p></p>', _draftId = " + JSON.stringify(draftId) + ','
+      + ' _replyEditorOpen = ' + replyOpen + ", _replyBaseline = '<p></p>', _handedOffId = '', _draftId = " + JSON.stringify(draftId) + ','
       + ' _replyRecipientsBaseline = ' + JSON.stringify(base) + ', _linkWindow = ' + linkWindow + ';\n'
       + ['_replyRecipientsNow', '_confirmLeavingReply', '_replyHasUnsentContent', '_leftReply', 'closePreview', 'handleArchive'].map(lift).join('\n')
       + '\nreturn { closePreview, handleArchive };';
@@ -305,7 +314,7 @@ describe('a reply the user left drops its stored draft, on every way out', () =>
       _scheduleDraftSave: () => {}, _updateReplyModeUI: () => {}, _prefillReplyBody: () => {}, __lists: lists,
     };
     const src = 'const { ' + Object.keys(env).join(', ') + ' } = __env;\n'
-      + "let _replyMode = 'reply', _replyEditorOpen = false, _replyBaseline = '', _replyRecipientsBaseline = '', _replyAttachments = [];\n"
+      + "let _replyMode = 'reply', _replyEditorOpen = false, _replyBaseline = '', _replyRecipientsBaseline = '', _replyAttachments = [], _handedOffId = '';\n"
       // As the real one fills them: the sender, everyone else too for reply all, nobody for a forward.
       + 'function _prefillReplyRecipients() {\n'
       + "  __lists.to.length = 0; __lists.cc.length = 0;\n"
@@ -324,8 +333,80 @@ describe('a reply the user left drops its stored draft, on every way out', () =>
     expect(r.dirty()).toBe(true);
   });
 
+  describe('Reply clicked again, which hides the editor', () => {
+    // A reply hidden with nothing written stayed stored: the next popup open
+    // brought it back, and closing it there asked "Discard draft?". One with
+    // work in it lost what was typed in the last half second: the debounced
+    // save found the editor closed. (A run with the real save and restore:
+    // tests/reply-put-away.test.js.)
+    function editor({ composeOpen = false } = {}) {
+      const calls = [];
+      const chips = () => ({ getChips: () => [], getPending: () => '' });
+      const env = {
+        previewReply: { classList: { contains: () => false } }, replyBody: { innerHTML: '' }, replyText: { value: '' },
+        chipForwardTo: chips(), chipReplyCc: chips(), chipReplyBcc: chips(),
+        replySendOpts: null, _settings: { replyFormat: 'html' }, setTimeout: () => 0,
+        clearTimeout: (t) => calls.push('clearTimeout:' + t),
+        _scheduleDraftSave: () => {}, _updateReplyModeUI: () => {}, _prefillReplyBody: () => {}, _prefillReplyRecipients: () => {},
+        composePanel: { classList: { contains: (c) => (c === 'hidden' ? !composeOpen : false) } },
+        _clearDraft: (id) => calls.push('clearDraft:' + id), __calls: calls,
+      };
+      const src = 'const { ' + Object.keys(env).join(', ') + ' } = __env;\n'
+        + "let _replyMode = 'reply', _replyEditorOpen = false, _replyBaseline = '', _replyRecipientsBaseline = '', _replyAttachments = [], _draftId = '', _handedOffId = '', _draftDebounce = 'timer';\n"
+        // The save reads the live editor: it must run while the editor is still open.
+        + "function _saveDraft() { __calls.push('saveDraft:' + (_replyEditorOpen ? 'open' : 'closed') + ':' + replyBody.innerHTML); }\n"
+        + ['_replyRecipientsNow', '_replyHasUnsentContent', '_handleReplyModeClick'].map(lift).join('\n')
+        + '\nreturn { click: _handleReplyModeClick, saved: (id) => { _draftId = id; }, open: () => _replyEditorOpen };';
+      return { r: new Function('__env', src)(env), env, calls };
+    }
+
+    it('with nothing written drops its stored draft', () => {
+      const e = editor();
+      e.r.click('reply');
+      e.r.saved('d1'); // the first save, half a second after the editor opened
+      e.r.click('reply');
+      expect(e.r.open()).toBe(false);
+      expect(e.calls).toEqual(['clearDraft:d1']);
+    });
+
+    it('with work in it keeps it, stored at once as it stands, the last edit included', () => {
+      const e = editor();
+      e.r.click('reply');
+      e.r.saved('d1');
+      e.env.replyBody.innerHTML = 'Thanks, see you then.';
+      e.r.click('reply');
+      expect(e.r.open()).toBe(false);
+      expect(e.calls).toEqual(['clearTimeout:timer', 'saveDraft:open:Thanks, see you then.']);
+    });
+
+    it('before its first save has nothing stored to drop', () => {
+      const e = editor();
+      e.r.click('reply');
+      e.r.click('reply');
+      expect(e.calls).toEqual([]);
+    });
+
+    it('leaves the one draft slot alone while a new message is being written', () => {
+      const e = editor({ composeOpen: true });
+      e.r.click('reply');
+      e.r.saved('d1');
+      e.r.click('reply');
+      expect(e.calls).toEqual([]);
+    });
+
+    it('switching to another mode drops nothing', () => {
+      const e = editor();
+      e.r.click('reply');
+      e.r.saved('d1');
+      e.r.click('forward');
+      expect(e.r.open()).toBe(true);
+      expect(e.calls).toEqual([]);
+    });
+  });
+
   it('every message opened or closed starts its reply from no recipients baseline', () => {
-    // So a restored reply's recipients, which the user chose, count as work.
+    // So a restored reply's recipients, which the user chose, count as work
+    // (unless the draft says it was stored untouched: tests/reply-put-away.test.js).
     expect(lift('openPreview')).toMatch(/_replyBaseline = '';\s*_replyRecipientsBaseline = '';/);
     expect(lift('closePreview')).toMatch(/_replyBaseline = '';\s*_replyRecipientsBaseline = '';/);
   });

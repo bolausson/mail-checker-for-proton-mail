@@ -239,7 +239,12 @@
   // The verification page's own texts (captcha/captcha-inject.js asks for
   // them with VERIFY_PAGE_TEXTS; it keeps English ones until they arrive).
   const VERIFY_PAGE_TEXT_KEYS = ['verifyDescription', 'verifyNextStep', 'verifyLoadFailed', 'verifyLoadAgain',
-    'verifyCancelled', 'verifyUnknownReply'];
+    'verifyCancelled', 'verifyUnknownReply', 'verifyTitle', 'verifySigningIn', 'verifySignedIn', 'verifyContinueInPopup',
+    'loginFailed'];
+  // The security-key page's (fido2/fido2-inject.js, VERIFY_PAGE_TEXTS with page 'fido2'), the same way.
+  const FIDO2_PAGE_TEXT_KEYS = ['securityKeyVerification', 'fido2TouchToSignIn', 'fido2TryAgain', 'fido2Close',
+    'fido2NoConnection', 'fido2NoChallenge', 'fido2CancelledOrTimedOut', 'fido2KeyNotRegistered', 'fido2UnknownError',
+    'fido2NoCredential', 'verifying', 'fido2Failed', 'fido2ContinueInNewTab', 'fido2MailboxPasswordNext', 'fido2SignedIn'];
   /** Proton's session limit: mapped by auth.js and accounts.js, or a 10406
    *  from a data call that neither maps (re-signing in an existing account). */
   function _isSessionLimit(err) {
@@ -616,7 +621,7 @@
    *  opens it, and the page closes or says to continue there. The popup's
    *  saved sign-in form goes first, as when the popup hands a sign-in over
    *  itself: the new tab can close the popup before its answer arrives, and
-   *  the security-key page has no popup at all (MC-084). */
+   *  the security-key page has no popup at all. */
   function _openVerificationStep(result) {
     const reply = _verificationStepReply(result);
     _clearPopupAccountDraft();
@@ -655,7 +660,7 @@
   /**
    * The verification tab's answer at the 'user' stage: the held session's
    * user lookup again with it (ProtonAccounts.submitHumanVerification), then
-   * the account. A verification gets one attempt, as a CAPTCHA does (MC-008):
+   * the account. A verification gets one attempt, as a CAPTCHA does:
    * a failed retry ends the sign-in and its session, and the page shows why.
    * Proton asking for another verification is a new step, not a retry. A
    * mailbox password the verified lookup shows to be wrong goes back to the
@@ -1201,10 +1206,11 @@
         return false;
 
       case 'VERIFY_PAGE_TEXTS':
-        // The verification page's texts in the user's language: it runs on
-        // account.proton.me without our translations, in English until this
-        // answers.
-        _userTexts(VERIFY_PAGE_TEXT_KEYS).then((texts) => sendResponse({ texts }));
+        // The verification page's texts, or the security-key page's, in the
+        // user's language: they run on account.proton.me without our
+        // translations, in English until this answers.
+        _userTexts(message.page === 'fido2' ? FIDO2_PAGE_TEXT_KEYS : VERIFY_PAGE_TEXT_KEYS)
+          .then((texts) => sendResponse({ texts }));
         return true;
 
       case 'CANCEL_PENDING_AUTH':

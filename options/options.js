@@ -985,12 +985,14 @@
   // and the poller can never disagree about what a rule means.
   let _quietRulesState = [];
 
+  // An example value per field: the address and regex ones are the same in
+  // every language, the two words are translated (placeholderKey).
   const QUIET_FIELDS = [
     { key: 'from', label: 'quietRuleFrom', placeholder: '@newsletter.shop.com' },
-    { key: 'fromName', label: 'quietRuleFromName', placeholder: 'Shop News' },
+    { key: 'fromName', label: 'quietRuleFromName', placeholderKey: 'quietRuleFromNamePlaceholder' },
     { key: 'to', label: 'quietRuleTo', placeholder: 'alias+shop@proton.me' },
     { key: 'subject', label: 'quietRuleSubject', placeholder: '^\\[Jira\\]', mono: true },
-    { key: 'body', label: 'quietRuleBody', placeholder: 'unsubscribe', mono: true },
+    { key: 'body', label: 'quietRuleBody', placeholderKey: 'quietRuleBodyPlaceholder', mono: true },
   ];
   const QUIET_ACTIONS = [
     { key: 'silenceNotification', label: 'quietRuleSilence' },
@@ -1124,7 +1126,7 @@
         const input = document.createElement('input');
         input.type = 'text';
         input.value = rule[f.key] || '';
-        input.placeholder = f.placeholder;
+        input.placeholder = f.placeholderKey ? ProtonI18n.t(f.placeholderKey) : f.placeholder;
         input.dataset.field = f.key;
         input.maxLength = ProtonNotificationRules.MAX_PATTERN_LENGTH;
         if (f.mono) input.className = 'mono';

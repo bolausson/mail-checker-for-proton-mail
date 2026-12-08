@@ -1,14 +1,13 @@
 // @vitest-environment jsdom
 /**
- * Proton asking to verify the new session's user lookup (MC-083).
+ * Proton asking to verify the new session's user lookup.
  *
  * After a sign-in it finds risky, Proton can create the session and then answer
  * its user lookup (GET core/v4/users) with Code 9001 and the methods
  * ownership-email and ownership-sms: prove the account is yours with a code sent
- * to the recovery address or phone. Owner report 2026-12-07: right after a
- * test account's 2FA and second password were removed, the sign-in got its
- * CAPTCHA, then this, and 2.1.2 left the CAPTCHA page on "signing in" for good
- * (master ended the sign-in instead, which still let nobody in).
+ * to the recovery address or phone. Seen in a real sign-in: right after an
+ * account's 2FA and second password were removed, the sign-in got its CAPTCHA,
+ * then this, and 2.1.2 left the CAPTCHA page on "signing in" for good.
  *
  * Proton's own clients answer any 9001 the same way (WebClients
  * withApiHandlers.ts): show the verification page for that request's challenge,
@@ -20,6 +19,7 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { JSDOM } from 'jsdom';
 
 const ROOT = join(__dirname, '..');
 const read = (...p) => readFileSync(join(ROOT, ...p), 'utf-8');
@@ -639,7 +639,7 @@ describe('the verification step in the background', () => {
     expect(block).toMatch(/if \(result && result\.needsHumanVerification\) \{[^}]*sendResponse\(\{ \.\.\._openVerificationStep\(result\), text: await _userText\('fido2ContinueInNewTab'\) \}\);/);
   });
 
-  it('the popup\'s saved sign-in form goes before the background opens the verification tab (MC-084)', () => {
+  it('the popup\'s saved sign-in form goes before the background opens the verification tab', () => {
     const b = background();
     b.api.open(held('u1'));
     expect(b.log).toEqual(['rules on', 'removed popupAccountDraft', 'tab opened']);
@@ -725,7 +725,7 @@ describe('the verification step in the background', () => {
     expect(await b.api.resume('solved', 'ownership-email')).toStrictEqual({ needsMailboxPassword: true });
     expect(b.api.get()).toEqual({ login: { username: 'u1@example.com' }, captcha: false });
     expect(b.diag).toEqual([]);
-    expect(INJECT).toMatch(/result\.needs2FA \|\| result\.needsMailboxPassword\)\) \{\s*status\.textContent = 'Continue in the extension popup\.\.\.';[^}]*closeAndReopen\(\);/);
+    expect(INJECT).toMatch(/result\.needs2FA \|\| result\.needsMailboxPassword\)\) \{\s*status\.textContent = texts\.verifyContinueInPopup;[^}]*closeAndReopen\(\);/);
   });
 
   it('CAPTCHA_SOLVED takes the page\'s method as the type, routes by stage, and refuses an unknown type', () => {
@@ -949,6 +949,8 @@ describe('the verification tab in the user\'s language', () => {
   const T = {
     verifyDescription: 'T-description', verifyNextStep: 'T-next', verifyLoadFailed: 'T-load-failed',
     verifyLoadAgain: 'T-again', verifyCancelled: 'T-cancelled', verifyUnknownReply: 'T-unknown',
+    verifyTitle: 'T-title', verifySigningIn: 'T-signing-in', verifySignedIn: 'T-signed-in',
+    verifyContinueInPopup: 'T-continue', loginFailed: 'T-login-failed',
   };
   function page({ texts, answer }) {
     window.history.replaceState(null, '', '/login#ext-captcha=tok123&methods=captcha');
@@ -961,7 +963,7 @@ describe('the verification tab in the user\'s language', () => {
           sent.push(msg);
           if (msg.type === 'VERIFY_PAGE_TEXTS') return texts;
           if (msg.type === 'CAPTCHA_KEEPALIVE') return { pending: true };
-          if (msg.type === 'CAPTCHA_SOLVED') return answer;
+          if (msg.type === 'CAPTCHA_SOLVED') return typeof answer === 'function' ? answer() : answer;
           return undefined;
         },
       },
@@ -1002,13 +1004,79 @@ describe('the verification tab in the user\'s language', () => {
     const p = page({ texts: { texts: { verifyDescription: '' } }, answer: {} });
     await vi.advanceTimersByTimeAsync(0);
     expect(p.desc().textContent).toBe('Complete the verification below to sign in.');
+    expect(document.querySelector('h1').textContent).toBe('Human Verification');
+    expect(document.title).toBe('Human Verification: Mail Checker for Proton Mail (unofficial)');
+  });
+
+  it('the tab keeps its title when the texts come before the page is drawn, or never come', async () => {
+    for (const [reply, title] of [[{ texts: T }, 'T-title: Mail Checker for Proton Mail (unofficial)'],
+      [undefined, 'Human Verification: Mail Checker for Proton Mail (unofficial)']]) {
+      window.history.replaceState(null, '', '/login#ext-captcha=tok123&methods=captcha');
+      if (document.body) document.documentElement.removeChild(document.body);
+      // Proton's own <title>, which the page's new <head> takes away.
+      document.head.appendChild(Object.assign(document.createElement('title'), { textContent: 'Proton Account' }));
+      window.stop = () => {};
+      globalThis.browser = { runtime: { sendMessage: async (msg) => (msg.type === 'VERIFY_PAGE_TEXTS' ? reply
+        : msg.type === 'CAPTCHA_KEEPALIVE' ? { pending: true } : undefined) } };
+      new Function(INJECT)();
+      await vi.advanceTimersByTimeAsync(0); // the answer first
+      document.documentElement.appendChild(document.createElement('body'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.title, JSON.stringify(reply)).toBe(title);
+    }
+  });
+
+  it('the heading and the tab\'s title too, the extension\'s name after it as it is', async () => {
+    page({ texts: { texts: T }, answer: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector('h1').textContent).toBe('T-title');
+    expect(document.title).toBe('T-title: Mail Checker for Proton Mail (unofficial)');
+  });
+
+  it('signing in, signed in, and the next step in the popup', async () => {
+    for (const [answer, end] of [[{ success: true }, 'T-signed-in'], [{ needs2FA: true }, 'T-continue'],
+      [{ needsMailboxPassword: true }, 'T-continue']]) {
+      const p = page({ texts: { texts: T }, answer });
+      await vi.advanceTimersByTimeAsync(0);
+      p.post({ type: 'HUMAN_VERIFICATION_SUCCESS', payload: { token: 's', type: 'captcha' } });
+      expect(p.status().textContent).toBe('T-signing-in');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(p.status().textContent, JSON.stringify(answer)).toBe(end);
+    }
+  });
+
+  it('a failure without a text of the background\'s, and one the background never answered, start with "Login failed"', async () => {
+    for (const [answer, end] of [[{ error: 'Incorrect captcha' }, 'T-login-failed: Incorrect captcha'],
+      [() => { throw new Error('Receiving end does not exist.'); }, 'T-login-failed: Receiving end does not exist.']]) {
+      const p = page({ texts: { texts: T }, answer });
+      await vi.advanceTimersByTimeAsync(0);
+      p.post({ type: 'HUMAN_VERIFICATION_SUCCESS', payload: { token: 's', type: 'captcha' } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(p.status().textContent).toBe(end);
+    }
+  });
+
+  /** A key list of background.js, e.g. VERIFY_PAGE_TEXT_KEYS. */
+  const keyList = (name) => JSON.parse(new RegExp('const ' + name + ' = (\\[[^\\]]*\\]);').exec(BACKGROUND)[1].replace(/'/g, '"'));
+  /** The keys of a page's own `texts`, in its source. */
+  const pageKeys = (src) => {
+    const at = src.indexOf('const texts = {');
+    return [...src.slice(at, src.indexOf('};', at)).matchAll(/^ {4}(\w+): /gm)].map((m) => m[1]);
+  };
+
+  it('each page asks for exactly the texts it has', () => {
+    expect(pageKeys(INJECT).sort()).toEqual(keyList('VERIFY_PAGE_TEXT_KEYS').sort());
+    expect(pageKeys(FIDO2).sort()).toEqual(keyList('FIDO2_PAGE_TEXT_KEYS').sort());
+    expect(pageKeys(INJECT).length).toBe(11);
+    expect(pageKeys(FIDO2).length).toBe(15);
   });
 
   it('each text the pages ask for exists in English and in every language, none left as its key', () => {
     const I18N = new Function('window', 'self', read('lib', 'i18n.js')
       + '; return window.ProtonI18n || self.ProtonI18n || ProtonI18n;')({}, {});
-    const keys = ['verifyDescription', 'verifyNextStep', 'verifyLoadFailed', 'verifyLoadAgain', 'verifyCancelled',
-      'verifyUnknownReply', 'fido2ContinueInNewTab'];
+    const verifyKeys = keyList('VERIFY_PAGE_TEXT_KEYS');
+    const fido2Keys = keyList('FIDO2_PAGE_TEXT_KEYS');
+    const keys = [...new Set([...verifyKeys, ...fido2Keys])];
     const english = {};
     for (const lang of ['en', 'de', 'fr', 'es', 'it', 'pt', 'nl', 'pl', 'ru', 'tr', 'sv', 'da', 'nb', 'fi', 'uk', 'cs',
       'ro', 'hu', 'el', 'hr', 'sk', 'bg', 'lt', 'lv', 'et', 'sl', 'sr', 'ca']) {
@@ -1021,26 +1089,166 @@ describe('the verification tab in the user\'s language', () => {
       }
     }
     I18N.setLanguage('en');
-    // The page's English fallbacks are the English texts.
-    for (const key of keys.slice(0, 6)) expect(INJECT).toContain(key + ': ' + JSON.stringify(english[key]).replace(/"/g, "'"));
-    expect(FIDO2).toContain("'" + english.fido2ContinueInNewTab + "'");
+    // Each page's English fallbacks are the English texts.
+    for (const key of verifyKeys) expect(INJECT).toContain(key + ': ' + JSON.stringify(english[key]).replace(/"/g, "'"));
+    for (const key of fido2Keys) expect(FIDO2).toContain(key + ': ' + JSON.stringify(english[key]).replace(/"/g, "'"));
   });
 
-  it('the background answers with each text in the user\'s language, for every sign-in', async () => {
+  it('the background answers with each text in the user\'s language, for every sign-in, and for the page that asks', async () => {
+    const at = BACKGROUND.indexOf("case 'VERIFY_PAGE_TEXTS':");
+    const handler = BACKGROUND.slice(BACKGROUND.indexOf('_userTexts(', at), BACKGROUND.indexOf('return true;', at));
     const body = ['_userText', '_userTexts'].map((n) => lift(BACKGROUND, n)).join('\n')
-      + "\nconst VERIFY_PAGE_TEXT_KEYS = ['verifyDescription', 'verifyNextStep', 'verifyLoadFailed', 'verifyLoadAgain', 'verifyCancelled', 'verifyUnknownReply'];"
-      + '\nreturn () => _userTexts(VERIFY_PAGE_TEXT_KEYS);';
+      + '\nconst VERIFY_PAGE_TEXT_KEYS = ' + JSON.stringify(keyList('VERIFY_PAGE_TEXT_KEYS')) + ';'
+      + '\nconst FIDO2_PAGE_TEXT_KEYS = ' + JSON.stringify(keyList('FIDO2_PAGE_TEXT_KEYS')) + ';'
+      + '\nreturn (message) => new Promise((sendResponse) => { ' + handler + ' });';
     let lang = 'en';
-    const texts = await new Function('ProtonI18n', 'getSettings', body)(
-      { getLanguage: () => lang, setLanguage: (l) => { lang = l; }, t: (k) => lang + ':' + k }, async () => ({ language: 'de' }))();
-    expect(texts).toEqual({
-      verifyDescription: 'de:verifyDescription', verifyNextStep: 'de:verifyNextStep', verifyLoadFailed: 'de:verifyLoadFailed',
-      verifyLoadAgain: 'de:verifyLoadAgain', verifyCancelled: 'de:verifyCancelled', verifyUnknownReply: 'de:verifyUnknownReply',
-    });
+    const answer = new Function('ProtonI18n', 'getSettings', body)(
+      { getLanguage: () => lang, setLanguage: (l) => { lang = l; }, t: (k) => lang + ':' + k }, async () => ({ language: 'de' }));
+    const expected = (name) => Object.fromEntries(keyList(name).map((k) => [k, 'de:' + k]));
+    expect(await answer({ type: 'VERIFY_PAGE_TEXTS' })).toEqual({ texts: expected('VERIFY_PAGE_TEXT_KEYS') });
+    expect(await answer({ type: 'VERIFY_PAGE_TEXTS', page: 'fido2' })).toEqual({ texts: expected('FIDO2_PAGE_TEXT_KEYS') });
     expect(lang).toBe('en'); // the background keeps its own language
-    expect(BACKGROUND).toContain("const VERIFY_PAGE_TEXT_KEYS = ['verifyDescription', 'verifyNextStep', 'verifyLoadFailed', 'verifyLoadAgain',\n    'verifyCancelled', 'verifyUnknownReply'];");
-    expect(BACKGROUND).toMatch(/case 'VERIFY_PAGE_TEXTS':[\s\S]*?_userTexts\(VERIFY_PAGE_TEXT_KEYS\)\.then\(\(texts\) => sendResponse\(\{ texts \}\)\);\s*return true;/);
     expect(BACKGROUND).toMatch(/'CANCEL_PENDING_AUTH', 'CLOSE_THIS_TAB', 'CAPTCHA_KEEPALIVE', 'VERIFY_PAGE_TEXTS',/);
+  });
+});
+
+describe('the security-key tab in the user\'s language', () => {
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const F = {
+    securityKeyVerification: 'F-title', fido2TouchToSignIn: 'F-touch', fido2TryAgain: 'F-again', fido2Close: 'F-close',
+    fido2NoConnection: 'F-no-connection', fido2NoChallenge: 'F-no-challenge', fido2CancelledOrTimedOut: 'F-cancelled',
+    fido2KeyNotRegistered: 'F-not-registered', fido2UnknownError: 'F-unknown', fido2NoCredential: 'F-no-credential',
+    verifying: 'F-verifying', fido2Failed: 'F-failed', fido2ContinueInNewTab: 'F-continue',
+    fido2MailboxPasswordNext: 'F-mailbox', fido2SignedIn: 'F-signed-in',
+  };
+  const b64 = (s) => Buffer.from(s).toString('base64');
+  const KEY = { rawIdB64: b64('id'), clientDataJSONB64: b64('{}'), authenticatorDataB64: b64('a'), signatureB64: b64('s') };
+  const OPTIONS = { AuthenticationOptions: { publicKey: { challenge: [1, 2, 3], rpId: 'proton.me', allowCredentials: [] } } };
+  const open = [];
+  afterEach(() => { while (open.length) open.pop().close(); });
+
+  /** The page with its background's answers (a function is called): Chrome's way (an overlay, as in
+   *  tests/session-limit.test.js), or `firefox`'s (the whole page taken over). `textsFirst`: the texts answer
+   *  before Proton's <body> arrives. */
+  async function fido2Page({ texts = { texts: F }, options = OPTIONS, webauthn = KEY, complete = { success: true },
+    firefox = false, textsFirst = false } = {}) {
+    const dom = new JSDOM('<!DOCTYPE html><html><head><title>Proton Account</title></head><body></body></html>',
+      { url: 'https://account.proton.me/login#ext-fido2', runScripts: 'outside-only' });
+    const w = dom.window;
+    open.push(w);
+    if (firefox) {
+      // What tells the page it runs in Firefox; the key prompt itself is not under test here.
+      w.cloneInto = (o) => o;
+      w.wrappedJSObject = w;
+      w.stop = () => {};
+    }
+    const sent = [];
+    const reply = (x) => (typeof x === 'function' ? x() : x);
+    w.browser = {
+      runtime: {
+        sendMessage: async (m) => {
+          sent.push(m);
+          if (m.type === 'VERIFY_PAGE_TEXTS') return reply(texts);
+          if (m.type === 'GET_FIDO2_OPTIONS') return reply(options);
+          if (m.type === 'FIDO2_PAGE_WEBAUTHN') return reply(webauthn);
+          if (m.type === 'FIDO2_COMPLETE') return reply(complete);
+          return undefined;
+        },
+      },
+    };
+    // As at document_start: no <body> yet; the page takeover runs when it appears.
+    w.document.documentElement.removeChild(w.document.body);
+    w.eval(FIDO2);
+    if (textsFirst) for (let i = 0; i < 4; i++) await tick();
+    w.document.documentElement.appendChild(w.document.createElement('body'));
+    for (let i = 0; i < 8; i++) await tick();
+    const $ = (id) => w.document.getElementById(id);
+    const shown = (id) => !!$(id) && !$(id).classList.contains('hidden');
+    return { w, sent, $, status: () => $('status').textContent, retry: () => shown('btn-retry') };
+  }
+
+  it('asks for its own texts and shows them: the tab\'s title, the heading, the buttons, the status', async () => {
+    const p = await fido2Page();
+    expect(p.sent.filter((m) => m.type === 'VERIFY_PAGE_TEXTS')).toEqual([{ type: 'VERIFY_PAGE_TEXTS', page: 'fido2' }]);
+    expect(p.w.document.title).toBe('F-title');
+    expect(p.$('fido2-title').textContent).toBe('F-title');
+    expect(p.$('btn-retry').textContent).toBe('F-again');
+    expect(p.$('btn-close').textContent).toBe('F-close');
+    expect(p.status()).toBe('F-signed-in');
+  });
+
+  it('a status shown before the texts arrive is shown again in the user\'s language', async () => {
+    let answer;
+    const p = await fido2Page({ texts: () => new Promise((r) => { answer = r; }), options: () => new Promise(() => {}) });
+    expect(p.status()).toBe('Touch your security key to sign in…');
+    expect(p.w.document.title).toBe('Security Key Verification');
+    answer({ texts: F });
+    await tick();
+    expect(p.status()).toBe('F-touch');
+    expect(p.w.document.title).toBe('F-title');
+  });
+
+  it('its errors, each in the user\'s language, a detail after its colon', async () => {
+    const cases = [
+      [{ options: null }, 'F-no-challenge'],
+      [{ options: () => { throw new Error('gone'); } }, 'F-no-connection'],
+      [{ webauthn: { error: 'x', errorName: 'NotAllowedError' } }, 'F-cancelled'],
+      [{ webauthn: { error: 'x', errorName: 'InvalidStateError' } }, 'F-not-registered'],
+      [{ webauthn: { error: 'Not allowed here', errorName: 'SecurityError' } }, 'SecurityError: Not allowed here'],
+      [{ complete: { error: 'Incorrect code' } }, 'F-failed: Incorrect code'],
+      [{ complete: () => { throw new Error('Receiving end does not exist.'); } }, 'F-failed: Receiving end does not exist.'],
+      [{ complete: { error: 'SESSION_LIMIT_REACHED', errorText: 'Made-up translated text' } }, 'Made-up translated text'],
+    ];
+    for (const [answers, text] of cases) {
+      const p = await fido2Page(answers);
+      expect(p.status(), JSON.stringify(answers)).toBe(text);
+    }
+  });
+
+  it('its successes: signed in, the mailbox password next, the verification tab next', async () => {
+    expect((await fido2Page({ complete: { success: true } })).status()).toBe('F-signed-in');
+    expect((await fido2Page({ complete: { needsMailboxPassword: true } })).status()).toBe('F-mailbox');
+    expect((await fido2Page({ complete: { needsVerification: true } })).status()).toBe('F-continue');
+    expect((await fido2Page({ complete: { needsVerification: true, text: 'Made-up' } })).status()).toBe('Made-up');
+  });
+
+  it('on Firefox, which takes over the whole page, the tab keeps its title when the texts come first, or never', async () => {
+    for (const textsFirst of [true, false]) {
+      expect((await fido2Page({ firefox: true, textsFirst })).w.document.title, String(textsFirst)).toBe('F-title');
+    }
+    expect((await fido2Page({ firefox: true, texts: null })).w.document.title).toBe('Security Key Verification');
+    // Chrome's overlay leaves Proton's <head> alone.
+    expect((await fido2Page({ textsFirst: true })).w.document.title).toBe('F-title');
+  });
+
+  it('on Chrome, where Proton\'s page runs on under the card and sets its own title, the tab keeps ours', async () => {
+    for (const [opts, title] of [[{ textsFirst: true }, 'F-title'], [{}, 'F-title'], [{ texts: null }, 'Security Key Verification']]) {
+      const p = await fido2Page(opts);
+      p.w.document.title = 'Proton Account: Sign-in'; // what Proton's sign-in page does when it renders
+      await tick();
+      expect(p.w.document.title, JSON.stringify(opts)).toBe(title);
+      const titles = p.w.document.head.querySelectorAll('title');
+      expect(titles.length).toBe(1);
+    }
+  });
+
+  it('a title with spaces the tab collapses settles at once (the reset compares what the tab reads back)', async () => {
+    const p = await fido2Page({ texts: { texts: { ...F, securityKeyVerification: ' F  title ' } } });
+    let changes = 0;
+    new p.w.MutationObserver(() => { changes++; })
+      .observe(p.w.document.head, { childList: true, subtree: true, characterData: true });
+    p.w.document.title = 'Proton Account: Sign-in';
+    for (let i = 0; i < 3; i++) await tick();
+    expect(p.w.document.title).toBe('F title');
+    expect(changes).toBeLessThan(5); // Proton's write and one reset, not one reset after another
+  });
+
+  it('without an answer, English stays', async () => {
+    const p = await fido2Page({ texts: null, complete: { error: 'Incorrect code' } });
+    expect(p.w.document.title).toBe('Security Key Verification');
+    expect(p.$('btn-retry').textContent).toBe('Try again');
+    expect(p.status()).toBe('Security key verification failed: Incorrect code');
+    expect(p.retry()).toBe(true);
   });
 });
 
@@ -1055,8 +1263,8 @@ describe('the steps that hand over to the verification tab', () => {
 
   it('the security-key page says to continue in the new tab, and closes without reopening the popup', () => {
     expect(FIDO2).toMatch(/if \(result && result\.needsVerification\) \{/);
-    // The background's text in the user's language, English without one.
-    expect(FIDO2).toMatch(/setStatus\(\(typeof result\.text === 'string' && result\.text\) \|\|\s*'Security key verified\. Continue in the new tab to finish signing in\.', 'success'\);/);
+    // The background's text in the user's language, the page's own without one.
+    expect(FIDO2).toMatch(/if \(typeof result\.text === 'string' && result\.text\) say\(null, 'success', result\.text\);\s*else say\('fido2ContinueInNewTab', 'success'\);/);
     expect(FIDO2).toContain("browser.runtime.sendMessage({ type: 'CLOSE_THIS_TAB', reopenPopup: false })");
   });
 });

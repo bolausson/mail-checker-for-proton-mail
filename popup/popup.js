@@ -189,6 +189,12 @@
   // (not for one whose draft was replaced meanwhile). Set by the first save
   // of a new compose or reply, restored with its draft, cleared with it.
   let _draftId = '';
+  // The mail (its draft id) handed to the file picker or to a Drive upload,
+  // whose files and links come back to that draft later. Its reply counts as
+  // work even with nothing typed (_replyHasUnsentContent), so it is never
+  // dropped without asking before they arrive; the mark is stored with the
+  // draft (handedOff) and restored with it. Cleared with the draft.
+  let _handedOffId = '';
   // This window was opened for a clicked mail link (?mailto=<token>, which
   // _openMailtoCompose swaps for link=1 once taken, so a reload still knows).
   // It exists for one mail, the link's or the draft the user kept instead,
@@ -1212,7 +1218,7 @@
    * there, and the background reopens the popup on success. The sign-in form
    * is no longer the user's to finish here: without dropping it, its close
    * saved it again, and every later open landed in the Accounts view until a
-   * sign-in succeeded (MC-084). Some Firefox builds don't auto-close the popup
+   * sign-in succeeded. Some Firefox builds don't auto-close the popup
    * when a tab opens: closed explicitly so the user isn't left looking
    * through it at the page.
    */
@@ -4582,6 +4588,9 @@
    *  restored draft counts, since its body will not match any baseline. */
   function _replyHasUnsentContent() {
     if (!_replyEditorOpen) return false;
+    // Handed to the file picker or a Drive upload: its files or links are on
+    // their way to this draft.
+    if (_handedOffId && _handedOffId === _draftId) return true;
     if (_replyRecipientsNow() !== _replyRecipientsBaseline) return true;
     if (_replyAttachments.length > 0) return true;
     if (replySendOpts) {
@@ -4651,7 +4660,7 @@
     // Only persist while the user is in the Accounts state. Once they leave
     // it (Back, a sign-in that succeeded, a Refresh or any render that shows
     // the inbox), the draft this window keeps goes too: kept, it brought
-    // every later open back to the Accounts view (MC-084).
+    // every later open back to the Accounts view.
     if (!_showingAccounts || stateAccounts.classList.contains('hidden')) {
       if (_ownsAccountDraft) _clearAccountDraft();
       return;
@@ -4760,6 +4769,11 @@
           data: a._base64Data || null,
         }));
       }
+      // Stored as it was opened, nothing written and nothing handed off for
+      // files or links: so restored it is still that (_restoreDraft), not
+      // work the user could lose.
+      draft.untouched = !_replyHasUnsentContent();
+      if (_handedOffId && _handedOffId === _draftId) draft.handedOff = true;
     } else {
       // Nothing is open, so there is nothing to save. Do NOT erase what is on
       // disk: closePreview() nulls _selectedMsg and openPreview() clears
@@ -4879,6 +4893,7 @@
    */
   function _clearDraft(onlyId) {
     _draftId = '';
+    _handedOffId = '';
     _clearSavedAt();
     clearTimeout(_draftDebounce);
     if (onlyId === '') return;
@@ -5169,6 +5184,9 @@
         _replyMode = draft.replyMode || 'reply';
         _replyEditorOpen = true;
         _draftId = draft.id || _ensureDraftId();
+        // Handed to the file picker or a Drive upload before: still work,
+        // whatever this window does to its editor, until its files arrive.
+        _handedOffId = draft.handedOff === true ? _draftId : '';
         _updateReplyModeUI();
         replyText.value = draft.replyText || '';
         _showSavedAt(draft.savedAt);
@@ -5197,6 +5215,14 @@
             });
           }
           _renderReplyAttachments();
+        }
+        // A reply stored with nothing written in it (the popup closed while it
+        // was open) is that again: hidden or left it goes, and closing it asks
+        // nothing. Any other, or one stored before drafts said so, counts as
+        // work: its baselines stay empty, which no restored reply matches.
+        if (draft.untouched === true) {
+          _replyBaseline = _settings.replyFormat === 'html' ? replyBody.innerHTML : replyText.value;
+          _replyRecipientsBaseline = _replyRecipientsNow();
         }
         return true;
       }
@@ -5531,6 +5557,18 @@
     const wasOpen = _replyEditorOpen;
     const prevMode = _replyMode;
     if (_replyMode === mode && _replyEditorOpen) {
+      // Hidden, the reply is put away. With work in it, it is stored now, as
+      // it stands: the debounced save finds the editor closed and stores
+      // nothing, which lost the last half second of typing. With nothing
+      // written it is given up, as when its message closes with it open
+      // (_leftReply): kept, it came back at the next popup open, where closing
+      // it asked "Discard draft?".
+      if (_replyHasUnsentContent()) {
+        clearTimeout(_draftDebounce);
+        _saveDraft();
+      } else if (_draftId && composePanel.classList.contains('hidden')) {
+        _clearDraft(_draftId);
+      }
       _replyEditorOpen = false;
     } else {
       _replyMode = mode;
@@ -6520,10 +6558,12 @@
       : (composeFrom.value || _composeAccountId);
     if (!accountId) { showToast(ProtonI18n.t('driveStartFailed')); return; }
     showToast(ProtonI18n.t('drivePreparing'));
+    // The mail the upload is for: its links come back to this draft.
+    const startedFor = _ensureDraftId();
     let res = null;
     try {
       res = await browser.runtime.sendMessage({
-        type: 'DRIVE_START_UPLOAD', accountId, options: { ...options, draftId: _ensureDraftId() },
+        type: 'DRIVE_START_UPLOAD', accountId, options: { ...options, draftId: startedFor },
       });
     } catch (_) { /* handled below */ }
     if (!res || res.error || !res.uploadId) {
@@ -6535,6 +6575,18 @@
       showToast(msg);
       return;
     }
+    // Left while the upload was being prepared (the mail closed, sent or
+    // discarded, another message or a new one opened): its links would come
+    // back to a mail no longer open. The upload stops, and nothing is handed
+    // off.
+    const stillOpen = surface === 'reply'
+      ? _replyEditorOpen && !!_selectedMsg && composePanel.classList.contains('hidden')
+      : !composePanel.classList.contains('hidden');
+    if (_draftId !== startedFor || !stillOpen) {
+      browser.runtime.sendMessage({ type: 'DRIVE_UPLOAD_CANCEL', uploadId: res.uploadId }).catch(() => {});
+      return;
+    }
+    _handedOffId = startedFor;
     _saveDraft();
     browser.tabs.create({
       url: browser.runtime.getURL(
@@ -6703,6 +6755,7 @@
   // the compose draft first, open filepicker.html in a tab, and when
   // the popup reopens it picks up any attachments from storage.
   function _openFilePicker() {
+    _handedOffId = _ensureDraftId();
     _saveDraft();
     browser.tabs.create({ url: browser.runtime.getURL('popup/filepicker.html') + '?draft=' + _ensureDraftId() });
     window.close();
@@ -8033,10 +8086,16 @@
       }
 
       case 'r': // Reply
-        if (previewOpen) {
+        // Not while a new message covers the preview: a reply there could not
+        // be seen.
+        if (previewOpen && composePanel.classList.contains('hidden')) {
           e.preventDefault();
-          const replyHtmlMode = _settings.replyFormat === 'html';
-          (replyHtmlMode ? replyBody : replyText).focus();
+          // The editor stays closed behind its mode buttons until one is
+          // chosen, and a closed editor takes no focus: r presses Reply, which
+          // stays greyed out until the message can be answered (a click on it
+          // then does nothing) and asks for Pro on the free plan.
+          if (!_replyEditorOpen) btnReplyMode.click();
+          else (_settings.replyFormat === 'html' ? replyBody : replyText).focus();
         }
         break;
     }

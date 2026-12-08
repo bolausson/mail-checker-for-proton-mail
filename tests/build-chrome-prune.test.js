@@ -3,7 +3,7 @@
  *
  * The folder had collected every release's package since 1.12.8; all of them
  * are on GitHub releases and in the stores, so the build now removes the CRX
- * files of earlier versions it made (owner, 2026-12-05). It touches only the
+ * files of earlier versions it made. It touches only the
  * names it writes (mcpm-<version>-chrome.crx), never anything else, and never
  * a newer package: one kept for a release retry must survive a build of an
  * older checkout.

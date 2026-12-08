@@ -1,12 +1,11 @@
 /**
- * The saved Add-account form, after a sign-in the CAPTCHA tab took over (MC-084).
+ * The saved Add-account form, after a sign-in the CAPTCHA tab took over.
  *
  * The popup keeps the half-filled sign-in form (the address only) so a user who
  * closes it to fetch a password finds it again. When a sign-in needed a CAPTCHA,
  * the popup opened the CAPTCHA tab and closed itself, and that close saved the
- * form. Every later open then landed in the Accounts view (owner report
- * 2026-12-07: "all the accounts look weird"), until a sign-in succeeded or the
- * user pressed Back. A Refresh showed the inbox, but left the stored form, so
+ * form. Every later open then landed in the Accounts view, where the accounts
+ * looked broken, until a sign-in succeeded or the user pressed Back. A Refresh showed the inbox, but left the stored form, so
  * the next open brought the Accounts view back.
  *
  * The real functions are lifted out of popup.js and run against a fake storage.
