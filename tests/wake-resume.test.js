@@ -681,7 +681,7 @@ describe('already-notified mail stays notified across workers', () => {
       NOTIFIER_SRC + '\nreturn ProtonNotifier;');
     const notifier = factory(
       browser, { isActive: () => false },
-      { getAccount: () => null, getAccounts: () => [{ id: 'acc1' }], getMailUrl: () => '' },
+      { getAccount: (id) => (id === 'acc1' ? { id: 'acc1' } : null), getAccounts: () => [{ id: 'acc1' }], getMailUrl: () => '' },
       { isPremium: () => false }, { playSound: async () => {} },
       { t: (k) => k }, async () => ({}), () => {}, { poll() {} });
     return { notifier, shown };

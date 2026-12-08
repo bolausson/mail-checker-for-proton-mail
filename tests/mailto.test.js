@@ -500,7 +500,7 @@ describe('the handler page', () => {
     const html = read('popup/mailto.html');
     expect(html).toMatch(/<script src="\.\.\/lib\/browser-polyfill\.js"><\/script>\s*<script src="mailto\.js"><\/script>/);
     expect(html).not.toMatch(/<script>|\son[a-z]+=/i);
-    expect(html.replace(/<[^>]+>/g, '').trim()).toBe('Mail Checker for Proton Mail');
+    expect(html.replace(/<[^>]+>/g, '').trim()).toBe('Mail Checker for Proton Mail (unofficial)');
   });
 });
 
@@ -1058,7 +1058,7 @@ describe('loading a window opened for a link', () => {
 describe('Firefox lists Mail Checker for mailto: links, Chrome does not', () => {
   it('names the handler after the extension and opens its own page', () => {
     expect(MANIFEST.protocol_handlers).toEqual([
-      { protocol: 'mailto', name: 'Mail Checker for Proton Mail', uriTemplate: '/popup/mailto.html#%s' },
+      { protocol: 'mailto', name: MANIFEST.name, uriTemplate: '/popup/mailto.html#%s' },
     ]);
   });
 

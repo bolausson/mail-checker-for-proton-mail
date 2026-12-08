@@ -29,12 +29,20 @@
   // clears the header rules), so the CAPTCHA tab keeps the background awake
   // with CAPTCHA_KEEPALIVE pings instead of the password being stored
   // anywhere. An abandoned CAPTCHA expires via CAPTCHA_EXPIRE_ALARM.
+  //
+  // stage: 'auth' while the sign-in request itself waits for its CAPTCHA (the
+  // password stays here for the retry); 'user' while Proton wants the user
+  // lookup of an already created session verified (ownership by email or
+  // SMS): ProtonAccounts holds that session and the password, and leaving
+  // this stage any way but success ends it (dropPendingVerification).
   let _pendingLogin = null;
   let _pendingCaptcha = false;
   const CAPTCHA_EXPIRE_ALARM = 'proton-captcha-expire';
   const CAPTCHA_EXPIRE_MIN = 15;
   function _setPendingLogin(value, opts) {
+    const leavingVerification = _pendingLogin && _pendingLogin.stage === 'user' && !(value && value.stage === 'user');
     _pendingLogin = value;
+    if (leavingVerification) ProtonAccounts.dropPendingVerification('cancelled');
     _pendingCaptcha = !!(value && opts && opts.needsCspOverride);
     if (_pendingCaptcha) {
       ProtonCSPShim.enableLoginCSPOverride();
@@ -192,19 +200,69 @@
     const status = err && err.status !== undefined ? ' status=' + err.status : '';
     return code + status;
   }
+  /** A failed sign-in step in the diagnostic log: the step, Proton's code and
+   *  the HTTP status, never Proton's text (it can hold a link with a token).
+   *  Support then sees which step a user is stuck at, also without debug
+   *  logging, a session-limit refusal (10406) included. A Cancel that won is
+   *  no failure. */
+  function _recordSignInFailure(step, err) {
+    if (err && err.message === 'SIGN_IN_CANCELLED') return;
+    try {
+      // The mailbox-password check wraps Proton's answer as "Mailbox password
+      // is incorrect" and keeps it as the cause: its code and status are
+      // that answer's. Only an HTTP error counts as one (a numeric status),
+      // not an openpgp or DOM error with a legacy numeric code.
+      const src = err && err.code == null && typeof err.status !== 'number' &&
+        err.cause && typeof err.cause.status === 'number' ? err.cause : err;
+      const code = src && (typeof src.code === 'number' || typeof src.code === 'string') ? src.code : null;
+      const status = src && typeof src.status === 'number' ? src.status : null;
+      ProtonDiag.record('signin.fail', { step, code, status });
+    } catch (_) { /* the log must never break a sign-in */ }
+  }
   /** A text of ours in the language the user chose. The background itself
    *  keeps the language it runs in, so nothing else it shows changes. */
   async function _userText(key) {
+    return (await _userTexts([key]))[key];
+  }
+  /** Several of our texts in the language the user chose, as { key: text }. */
+  async function _userTexts(keys) {
     let lang = 'en';
     try { lang = (await getSettings()).language || 'en'; } catch (_) { /* English */ }
     const before = ProtonI18n.getLanguage();
     ProtonI18n.setLanguage(lang);
-    try { return ProtonI18n.t(key); } finally { ProtonI18n.setLanguage(before); }
+    try {
+      const texts = {};
+      for (const key of keys) texts[key] = ProtonI18n.t(key);
+      return texts;
+    } finally { ProtonI18n.setLanguage(before); }
   }
+  // The verification page's own texts (captcha/captcha-inject.js asks for
+  // them with VERIFY_PAGE_TEXTS; it keeps English ones until they arrive).
+  const VERIFY_PAGE_TEXT_KEYS = ['verifyDescription', 'verifyNextStep', 'verifyLoadFailed', 'verifyLoadAgain',
+    'verifyCancelled', 'verifyUnknownReply'];
   /** Proton's session limit: mapped by auth.js and accounts.js, or a 10406
    *  from a data call that neither maps (re-signing in an existing account). */
   function _isSessionLimit(err) {
     return !!err && (err.message === 'SESSION_LIMIT_REACHED' || err.code === 10406);
+  }
+  /** The CAPTCHA page's text for a retry after a solved CAPTCHA that failed:
+   *  ours in the user's language for keys this version cannot read
+   *  (PQC_UNSUPPORTED, auth.js), else our "Login failed" followed by the
+   *  reason as Proton or the browser gave it (not translated by us), with any
+   *  markup taken out. */
+  async function _captchaRetryErrorText(err) {
+    if (err && err.code === 'PQC_UNSUPPORTED') return _userText('pqcUnsupported');
+    const why = String((err && err.message) || '').replace(/<[^>]*>/g, '').trim().slice(0, 200);
+    return (await _userText('loginFailed')) + (why ? ': ' + why : '');
+  }
+  /** The CAPTCHA page's reply to a puzzle solved with no sign-in pending (it
+   *  expired after CAPTCHA_EXPIRE_MIN, or ended otherwise): our text, so the
+   *  page says to sign in again and shows no puzzle that leads nowhere. */
+  async function _noPendingCaptchaReply() {
+    return {
+      error: 'No pending login. Please try signing in again.',
+      errorText: (await _userText('loginFailed')) + ': ' + (await _userText('sessionExpiredSignIn')),
+    };
   }
   /** The reply for a failed sign-in step. Proton's session limit and our Pro
    *  check also get our own text, ready to show: the CAPTCHA and security-key
@@ -232,6 +290,10 @@
    *  already and only the password is left. Any other failure keeps it all
    *  for the page's Try again. */
   async function _fido2ErrorReply(err) {
+    // Cancelled from the popup while the key was checked: Cancel won and the
+    // sign-in is gone (ProtonAccounts _checkPendingStep), so the page says so
+    // and offers Close only.
+    if (err && err.message === 'SIGN_IN_CANCELLED') return { error: err.message, errorText: await _userText('fido2Cancelled') };
     if (_isSessionLimit(err) || (err && err.message === 'PREMIUM_REQUIRED')) {
       _setPendingLogin(null);
       ProtonAccounts.cancelPendingAuth();
@@ -271,6 +333,10 @@
     // account's mailbox.
     try { await ProtonAccounts.initUrlDetection(); } catch (_) { /* links by list position */ }
     _markLoaded();
+    // Half-finished sign-ins an earlier background held when the browser
+    // stopped it: their sessions are ended now that the accounts are known
+    // (one an account holds is kept). Not waited for.
+    ProtonAccounts.endOrphanedHalfSessions().catch(() => {});
 
     // Apply synced account settings on startup (if sync enabled). Sync is
     // Pro: after the trial the switch stays stored, but nothing is taken from
@@ -509,17 +575,6 @@
   // Even temporary-installed extensions can't rely on it.
 
   /**
-   * Attempt login, handling CAPTCHA and 2FA responses.
-   *
-   * Three possible outcomes:
-   *   1. Success → starts polling, returns { success: true, accountId }
-   *   2. 2FA required → stores _pendingLogin, returns { needs2FA, twoFactorType }
-   *   3. CAPTCHA required (HTTP 9001) → stores _pendingLogin, returns { needsCaptcha }
-   *
-   * On CAPTCHA, opens captcha/captcha.html which loads the hCaptcha iframe.
-   * The CAPTCHA_SOLVED message triggers a retry with the token.
-   */
-  /**
    * Common epilogue shared by every successful login variant (password, 2FA,
    * FIDO2, two-password): clear the pending-login CSP state and the popup's
    * saved login draft, then do an initial poll and start the poller.
@@ -534,9 +589,138 @@
     await ProtonPoller.resetBackoff();
   }
 
-  async function _tryLogin(username, password, captchaToken) {
+  // The verification tab: Proton's sign-in page, where captcha/captcha-inject.js
+  // frames Proton's verification page with this challenge and its methods.
+  function _verificationTabUrl(token, methods) {
+    const list = Array.isArray(methods) && methods.length ? methods : ['captcha'];
+    return 'https://account.proton.me/login#ext-captcha=' + encodeURIComponent(token) +
+      '&methods=' + encodeURIComponent(list.join(','));
+  }
+
+  /** Hold a sign-in at its verification step (the user lookup of its new
+   *  session, which ProtonAccounts keeps) and answer with the challenge, as
+   *  for a CAPTCHA: the popup opens the verification tab with it, and an open
+   *  tab shows Proton's page for it. The password is not kept here for it.
+   *  The challenge is kept: only an answer from a page that showed it counts
+   *  (CAPTCHA_SOLVED). */
+  function _verificationStepReply(result, username) {
+    const name = username || (_pendingLogin && _pendingLogin.username) || '';
+    _setPendingLogin({ username: name, stage: 'user', challenge: result.humanVerificationToken }, { needsCspOverride: true });
+    const methods = Array.isArray(result.verificationMethods) ? result.verificationMethods : [];
+    debugLog('[ProtonMailChecker] Human verification required for the user lookup, methods:', JSON.stringify(methods));
+    return { needsCaptcha: true, humanVerificationToken: result.humanVerificationToken, verificationMethods: methods };
+  }
+
+  /** The same for a step whose page cannot open the tab itself (the popup's
+   *  2FA and mailbox-password forms, the security-key page): the background
+   *  opens it, and the page closes or says to continue there. The popup's
+   *  saved sign-in form goes first, as when the popup hands a sign-in over
+   *  itself: the new tab can close the popup before its answer arrives, and
+   *  the security-key page has no popup at all (MC-084). */
+  function _openVerificationStep(result) {
+    const reply = _verificationStepReply(result);
+    _clearPopupAccountDraft();
+    browser.tabs.create({ url: _verificationTabUrl(reply.humanVerificationToken, reply.verificationMethods) });
+    return { needsVerification: true };
+  }
+
+  // The token types Proton's verification page reports, each the method the
+  // user completed there (WebClients applications/verify). A solved CAPTCHA
+  // from an older page comes without one.
+  const VERIFICATION_TOKEN_TYPES = new Set(['captcha', 'email', 'sms', 'ownership-email', 'ownership-sms']);
+
+  /** Whether a verification page's answer is for the challenge the sign-in
+   *  waits for now: the one its page showed (_pendingLogin.challenge), at the
+   *  'user' stage also the one ProtonAccounts holds. A 2FA or mailbox-password
+   *  step waits for none. */
+  function _isCurrentChallenge(challenge) {
+    return !!(_pendingLogin && _pendingLogin.challenge && challenge === _pendingLogin.challenge &&
+      (_pendingLogin.stage !== 'user' || challenge === ProtonAccounts.heldVerificationChallenge()));
+  }
+
+  /** The user cancelled a half-finished sign-in: the popup's 2FA, security-key
+   *  or mailbox-password prompt (no challenge), or Proton's verification page
+   *  leaving its flow (its CLOSE, with the challenge it showed). Its session is
+   *  ended (cancelPendingAuth; leaving the 'user' stage drops a held
+   *  verification), and the popup does not reopen the prompt. A page left from
+   *  an earlier sign-in, or from a step since replaced, ends nothing, as for
+   *  its answer (CAPTCHA_SOLVED). Whether it cancelled. */
+  function _cancelPendingSignIn(challenge) {
+    if (challenge !== undefined && !_isCurrentChallenge(challenge)) return false;
+    _setPendingLogin(null);
+    ProtonAccounts.cancelPendingAuth();
+    return true;
+  }
+
+  /**
+   * The verification tab's answer at the 'user' stage: the held session's
+   * user lookup again with it (ProtonAccounts.submitHumanVerification), then
+   * the account. A verification gets one attempt, as a CAPTCHA does (MC-008):
+   * a failed retry ends the sign-in and its session, and the page shows why.
+   * Proton asking for another verification is a new step, not a retry. A
+   * mailbox password the verified lookup shows to be wrong goes back to the
+   * popup's mailbox-password step, as Proton has verified the session: the
+   * page closes and reopens the popup. Only this sign-in's own pending state
+   * is touched: another sign-in that started meanwhile keeps its own.
+   */
+  async function _resumeVerifiedLogin(token, tokenType) {
+    const own = _pendingLogin;
     try {
-      const result = await ProtonAccounts.login(username, password, captchaToken);
+      const result = await ProtonAccounts.submitHumanVerification(token, tokenType);
+      if (result && result.needsHumanVerification) return _verificationStepReply(result);
+      if (result && result.needsMailboxPassword) {
+        // The held verification is released already: leaving its stage ends nothing.
+        if (_pendingLogin === own) _setPendingLogin({ username: (own && own.username) || '' });
+        return { needsMailboxPassword: true };
+      }
+      if (_pendingLogin === own) {
+        await _finishLoginFlow();
+      } else {
+        _clearPopupAccountDraft();
+        await ProtonPoller.initialLoad();
+        await ProtonPoller.resetBackoff();
+      }
+      return { success: true, accountId: result };
+    } catch (err) {
+      console.error('[ProtonMailChecker] Verified sign-in failed:', _signInErrorForLog(err));
+      _recordSignInFailure('verification', err);
+      if (_pendingLogin === own) _setPendingLogin(null);
+      const reply = await _signInErrorReply(err);
+      if (!reply.errorText) {
+        // Cancelled from the popup meanwhile: no reason to show but that.
+        reply.errorText = err && err.message === 'SIGN_IN_CANCELLED'
+          ? await _userText('loginFailed') : await _captchaRetryErrorText(err);
+      }
+      return reply;
+    }
+  }
+
+  /**
+   * Attempt a sign-in. The outcomes:
+   *   - success: starts polling, { success: true, accountId };
+   *   - 2FA or the mailbox password needed: stores _pendingLogin, { needs2FA,
+   *     twoFactorType } or { needsMailboxPassword } for the popup;
+   *   - human verification (Proton's 9001), { needsCaptcha, humanVerificationToken,
+   *     verificationMethods }: for the sign-in request itself (stage 'auth',
+   *     the password kept for the retry), or for the new session's user lookup
+   *     (stage 'user', _verificationStepReply). The popup opens
+   *     account.proton.me/login#ext-captcha=..., where captcha/captcha-inject.js
+   *     frames Proton's page; its CAPTCHA_SOLVED message retries the sign-in
+   *     once at 'auth' and goes to _resumeVerifiedLogin at 'user'.
+   *
+   * `hv`: a solved verification for the sign-in request, { token, type }
+   * (a bare string is a CAPTCHA token).
+   */
+  async function _tryLogin(username, password, hv) {
+    const captchaToken = typeof hv === 'string' ? hv : hv && hv.token;
+    try {
+      const result = await ProtonAccounts.login(username, password, hv);
+
+      // Proton wants the user lookup of the new session verified (ownership
+      // by email or SMS): the verification tab shows its page for that, the
+      // popup opening it after a password alone, the CAPTCHA page in place
+      // after a solved CAPTCHA.
+      if (result && result.needsHumanVerification) return _verificationStepReply(result, username);
 
       // 2FA required: return to popup for code input
       if (result && result.needs2FA) {
@@ -556,13 +740,17 @@
       await _finishLoginFlow();
       return { success: true, accountId: result };
     } catch (err) {
-      // Human verification required (Proton error code 9001)
-      if (err.code === 9001 && err.details) {
+      // Human verification required (Proton error code 9001). Only on a first
+      // attempt: after a solved CAPTCHA a 9001 ends the sign-in like any other
+      // failure (below), as a CAPTCHA gets one attempt in Proton's own client
+      // (HumanVerificationModal.tsx).
+      if (err.code === 9001 && err.details && !captchaToken) {
         const hvToken = err.details.HumanVerificationToken;
         const methods = err.details.HumanVerificationMethods || [];
-        // The only flow that frames verify.proton.me, so the only one that
-        // needs the header override.
-        _setPendingLogin({ username, password }, { needsCspOverride: true });
+        // Framing verify.proton.me needs the header override, here and at the
+        // 'user' stage (_verificationStepReply). The challenge is kept: only
+        // an answer from a page that showed it counts (CAPTCHA_SOLVED).
+        _setPendingLogin({ username, password, stage: 'auth', challenge: hvToken }, { needsCspOverride: true });
         debugLog('[ProtonMailChecker] Human verification required, methods:', JSON.stringify(methods));
         return {
           needsCaptcha: true,
@@ -571,12 +759,25 @@
         };
       }
       console.error('[ProtonMailChecker] Add account failed:', _signInErrorForLog(err));
+      _recordSignInFailure(captchaToken ? 'captcha' : 'password', err);
       // Retrying this sign-in cannot help (the user has to sign out elsewhere,
       // or the account is not on Pro), and the session-limit message sends
       // them to Proton's settings on account.proton.me, where an armed CAPTCHA
       // override would still strip the page's security headers.
       if (_isSessionLimit(err) || err.message === 'PREMIUM_REQUIRED') _setPendingLogin(null);
-      return _signInErrorReply(err);
+      const reply = await _signInErrorReply(err);
+      // A CAPTCHA gets one attempt, as in Proton's own client (WebClients
+      // HumanVerificationModal.tsx: "Captcha is just given one attempt"): a
+      // retry after a solved CAPTCHA that fails for any reason ends the
+      // sign-in like the session limit. The page shows why and offers the
+      // puzzle no more, and the password and the header override go now
+      // instead of at the 15-minute expiry. The user signs in again from the
+      // popup.
+      if (captchaToken && !reply.errorText) {
+        _setPendingLogin(null);
+        reply.errorText = await _captchaRetryErrorText(err);
+      }
+      return reply;
     }
   }
 
@@ -682,7 +883,7 @@
     'ADD_ACCOUNT', 'REMOVE_ACCOUNT', 'CAPTCHA_SOLVED', 'SET_2FA_METHOD',
     'SUBMIT_2FA', 'GET_FIDO2_OPTIONS', 'FIDO2_PAGE_WEBAUTHN', 'FIDO2_COMPLETE',
     'SUBMIT_MAILBOX_PASSWORD', 'GET_PENDING_MAILBOX_PASSWORD',
-    'CANCEL_PENDING_AUTH', 'CLOSE_THIS_TAB', 'CAPTCHA_KEEPALIVE',
+    'CANCEL_PENDING_AUTH', 'CLOSE_THIS_TAB', 'CAPTCHA_KEEPALIVE', 'VERIFY_PAGE_TEXTS',
 
     // Read-only email viewing (popup additionally forces plaintext for free tier)
     'MARK_READ', 'MARK_UNREAD', 'GET_MESSAGE', 'GET_PREVIEW_BLOB',
@@ -733,8 +934,8 @@
   //                            STAR, UNSTAR, LABEL_MESSAGE, UNLABEL_MESSAGE, MOVE_TO_FOLDER,
   //                            SNOOZE, REPORT_PHISHING
   //   4. Compose / send:       SEND_NEW_MESSAGE, SEND_REPLY, FORWARD_MESSAGE, GET_MESSAGE,
-  //                            GET_ATTACHMENT, SEARCH_CONTACTS, GET_ADDRESSES, GET_LABELS,
-  //                            GET_FOLDERS
+  //                            GET_ATTACHMENT, SEARCH_CONTACTS, GET_ADDRESSES,
+  //                            GET_ADDRESS_EMAIL, GET_LABELS, GET_FOLDERS
   //   5. Misc:                 SETTINGS_CHANGED, REFRESH, TEST_SOUND, DND_*
   //   6. Premium / trial:      GET_PREMIUM_STATUS, START_TRIAL, OPEN_PAYMENT_PAGE,
   //                            SET_LICENSE_KEY, REMOVE_LICENSE_KEY, VALIDATE_LICENSE,
@@ -912,10 +1113,17 @@
                 sendResponse({ needsMailboxPassword: true });
                 return;
               }
+              if (result && result.needsHumanVerification) {
+                // The security-key page has no translations of its own: the
+                // text that sends the user on to the new tab comes from here.
+                sendResponse({ ..._openVerificationStep(result), text: await _userText('fido2ContinueInNewTab') });
+                return;
+              }
               await _finishLoginFlow();
               sendResponse({ success: true, accountId: result });
             } catch (err) {
               console.error('[ProtonMailChecker] FIDO2 auth failed:', _signInErrorForLog(err));
+              _recordSignInFailure('security_key', err);
               sendResponse(await _fido2ErrorReply(err));
             }
           })();
@@ -932,10 +1140,22 @@
                 sendResponse({ needsMailboxPassword: true });
                 return;
               }
+              if (result && result.needsHumanVerification) {
+                sendResponse(_openVerificationStep(result));
+                return;
+              }
               await _finishLoginFlow();
               sendResponse({ success: true, accountId: result });
             } catch (err) {
               console.error('[ProtonMailChecker] 2FA failed:', _signInErrorForLog(err));
+              _recordSignInFailure('totp', err);
+              // Proton's session limit: no code can finish this sign-in, so
+              // its half-session is ended now, as the security-key page does
+              // (_fido2ErrorReply), instead of the popup asking for a code again.
+              if (_isSessionLimit(err)) {
+                _setPendingLogin(null);
+                ProtonAccounts.cancelPendingAuth();
+              }
               sendResponse(await _signInErrorReply(err));
             }
           })();
@@ -947,11 +1167,22 @@
         if (message.password) {
           (async () => {
             try {
-              const accountId = await ProtonAccounts.submitMailboxPassword(message.password);
+              const result = await ProtonAccounts.submitMailboxPassword(message.password);
+              if (result && result.needsHumanVerification) {
+                sendResponse(_openVerificationStep(result));
+                return;
+              }
               await _finishLoginFlow();
-              sendResponse({ success: true, accountId });
+              sendResponse({ success: true, accountId: result });
             } catch (err) {
               console.error('[ProtonMailChecker] Mailbox password auth failed:', _signInErrorForLog(err));
+              _recordSignInFailure('mailbox_password', err);
+              // Proton's session limit: no password can finish this sign-in
+              // (see SUBMIT_2FA).
+              if (_isSessionLimit(err)) {
+                _setPendingLogin(null);
+                ProtonAccounts.cancelPendingAuth();
+              }
               sendResponse(await _signInErrorReply(err));
             }
           })();
@@ -960,16 +1191,24 @@
         return false;
 
       case 'GET_PENDING_MAILBOX_PASSWORD':
-        sendResponse({ pending: !!ProtonAccounts.hasPendingMailboxPassword() });
+        // wrongPassword: the verified lookup after a human verification showed
+        // the mailbox password wrong; the popup says so in its sign-in error
+        // line under the mailbox-password form, as after a wrong one typed there.
+        sendResponse({
+          pending: !!ProtonAccounts.hasPendingMailboxPassword(),
+          wrongPassword: !!ProtonAccounts.pendingMailboxPasswordWasWrong(),
+        });
         return false;
 
+      case 'VERIFY_PAGE_TEXTS':
+        // The verification page's texts in the user's language: it runs on
+        // account.proton.me without our translations, in English until this
+        // answers.
+        _userTexts(VERIFY_PAGE_TEXT_KEYS).then((texts) => sendResponse({ texts }));
+        return true;
+
       case 'CANCEL_PENDING_AUTH':
-        // User cancelled a half-completed login (2FA, FIDO2, or mailbox-pwd
-        // prompt). Drop the partial server session reference so the popup
-        // doesn't auto-reopen the same prompt next time it's launched.
-        _setPendingLogin(null);
-        ProtonAccounts.cancelPendingAuth();
-        sendResponse({ ok: true });
+        sendResponse({ ok: _cancelPendingSignIn(message.challenge) });
         return false;
 
       case 'CAPTCHA_KEEPALIVE':
@@ -979,13 +1218,25 @@
         return false;
 
       case 'CAPTCHA_SOLVED':
-        if (_pendingLogin && message.captchaToken) {
-          _tryLogin(_pendingLogin.username, _pendingLogin.password, message.captchaToken)
-            .then(sendResponse);
+        // A tab left from an earlier sign-in, or from a step since replaced,
+        // gets the expired text and changes nothing here.
+        if (message.captchaToken && _isCurrentChallenge(message.challenge)) {
+          // The method Proton's page reported with its token; none (an older
+          // page, the legacy message) is a CAPTCHA.
+          const tokenType = message.tokenType === undefined ? 'captcha' : message.tokenType;
+          if (!VERIFICATION_TOKEN_TYPES.has(tokenType)) {
+            _setPendingLogin(null);
+            _userText('loginFailed').then((text) => sendResponse({ error: 'Unsupported verification', errorText: text }));
+            return true;
+          }
+          (_pendingLogin.stage === 'user'
+            ? _resumeVerifiedLogin(message.captchaToken, tokenType)
+            : _tryLogin(_pendingLogin.username, _pendingLogin.password, { token: message.captchaToken, type: tokenType })
+          ).then(sendResponse);
           return true;
         }
-        sendResponse({ error: 'No pending login. Please try signing in again.' });
-        return false;
+        _noPendingCaptchaReply().then(sendResponse);
+        return true;
 
       case 'REORDER_ACCOUNT':
         if (message.accountId && message.direction) {
@@ -1424,6 +1675,21 @@
         if (message.accountId) {
           ProtonAccounts.getAddresses(message.accountId).then(addresses => {
             sendResponse(addresses);
+          }).catch(err => {
+            sendResponse({ error: err.message });
+          });
+          return true;
+        }
+        return false;
+
+      // One own address by its ID, whatever its Status or Send: the reply asks
+      // for the address a mail was delivered to (its AddressID) when the
+      // GET_ADDRESSES list does not have it, as it cannot send. Reply all
+      // leaves that address out too.
+      case 'GET_ADDRESS_EMAIL':
+        if (message.accountId && message.addressId) {
+          ProtonAccounts.getAddressEmailById(message.accountId, message.addressId).then(email => {
+            sendResponse({ email });
           }).catch(err => {
             sendResponse({ error: err.message });
           });

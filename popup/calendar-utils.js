@@ -486,6 +486,26 @@ const PopupCalendar = (() => {
   }
 
   /**
+   * The toast for an answer to an invitation that was not sent. The codes
+   * the background gives get our text, in the user's language, instead of the
+   * code: for its recipient (the organizer), whose Proton address cannot take
+   * encrypted mail any more (RECIPIENT_ADDRESS_DISABLED) or how to encrypt
+   * for whom could not be confirmed; Proton rejecting the send each time
+   * (SEND_TEMPORARILY_REJECTED, as for any mail); Pro needed
+   * (PREMIUM_REQUIRED, the plan ended while the popup was open). Anything
+   * else keeps the reason.
+   */
+  function _rsvpErrorText(code) {
+    if (code === 'RECIPIENT_ADDRESS_DISABLED') return ProtonI18n.t('rsvpOrganizerDisabled');
+    if (code === 'RECIPIENT_KEYS_UNAVAILABLE' || code === 'RECIPIENT_KEYS_UNREADABLE') {
+      return ProtonI18n.t('rsvpFailed') + ': ' + ProtonI18n.t('recipientKeysUnavailable');
+    }
+    if (code === 'SEND_TEMPORARILY_REJECTED') return ProtonI18n.t('sendTemporarilyRejected');
+    if (code === 'PREMIUM_REQUIRED') return ProtonI18n.t('upgradeRequired');
+    return ProtonI18n.t('rsvpFailed') + ': ' + code;
+  }
+
+  /**
    * Normalise an email for owner-matching: lowercase + strip sub-addressing
    * (the "+tag" before the @). A Proton plus-alias such as
    * mail+shop@example.com is delivered to, and owned by, the base address
@@ -1218,7 +1238,7 @@ const PopupCalendar = (() => {
             { email: myAtt.email, status: bd.apiStatus });
         } catch (e) {
           failed();
-          showToast(ProtonI18n.t('rsvpFailed') + ': ' + e.message);
+          showToast(_rsvpErrorText(e && e.message));
         }
       });
       buttons.appendChild(btn);

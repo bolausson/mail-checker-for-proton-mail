@@ -149,6 +149,8 @@ const ProtonNotifier = (() => {
     const s = await getSettings();
     if (s.notificationsEnabled === false) return;
     if (!messages || messages.length === 0) return;
+    // A poll that finished after its account was removed announces nothing.
+    if (accountId && !ProtonAccounts.getAccount(accountId)) return;
 
     // Per-account notification switch. A Pro setting: without Premium it
     // stays stored (it applies again with Premium) but notifications are on.
@@ -360,6 +362,7 @@ const ProtonNotifier = (() => {
    */
   async function notifyAuthError(accountEmail, reason, accountId) {
     if (_authErrorNotified.has(accountEmail)) return;
+    if (accountId && !ProtonAccounts.getAccount(accountId)) return;
     _authErrorNotified.add(accountEmail);
 
     const s = await getSettings();
@@ -376,6 +379,30 @@ const ProtonNotifier = (() => {
       title: accountEmail,
       message: body,
     });
+  }
+
+  /**
+   * An account was removed, which is Mail Checker's sign-out: the
+   * notifications still shown for it (on screen or in the notification
+   * centre) go too, with their click data, and its sign-in-again notice may
+   * come again for a new sign-in. The stored map is loaded first, as it is
+   * written whole (see _rememberNotification).
+   */
+  async function forgetAccount(accountId, accountEmail) {
+    if (!accountId) return;
+    await _ensureDataLoaded();
+    const ids = [];
+    for (const [notifId, data] of _notificationData) {
+      if (data && data.accountId === accountId) ids.push(notifId);
+    }
+    if (accountEmail) {
+      const authId = `proton-autherror-${accountEmail}`;
+      if (!ids.includes(authId)) ids.push(authId);
+      _authErrorNotified.delete(accountEmail);
+    }
+    for (const notifId of ids) _notificationData.delete(notifId);
+    await Promise.allSettled(ids.map((notifId) => browser.notifications.clear(notifId)));
+    await _persistNotifData();
   }
 
   async function seedNotifiedIds(messages) {
@@ -397,6 +424,7 @@ const ProtonNotifier = (() => {
     init,
     notifyNewMessages,
     notifyAuthError,
+    forgetAccount,
     seedNotifiedIds,
     playSound,
   };

@@ -103,6 +103,19 @@ const ProtonPremium = (() => {
   // user entered; these check it again before any request.
   const KEY_PATTERN = /^sub_[0-7][0-9a-hjkmnp-tv-z]{25}$/;
   const TXN_PATTERN = /^txn_[0-7][0-9a-hjkmnp-tv-z]{25}$/;
+
+  /**
+   * Whether a stored key is one the proxy can answer for: a string with the
+   * subscription-ID shape once trimmed and lowercased, as the proxy reads it
+   * (1.14.x stored keys as typed, capitals included, and those still work).
+   * Only a new entry used to be checked: a stored value of another shape was
+   * sent anyway, refused, and for a confirmed key asked again every 6 hours
+   * for good. init() checks every key it loads; setLicenseKey, the only other
+   * way a key gets in, checks its own.
+   */
+  function _storedKeyUsable(k) {
+    return typeof k === 'string' && KEY_PATTERN.test(k.trim().toLowerCase());
+  }
   // Paddle creates the subscription a few seconds after checkout.completed,
   // so the txn→sub lookup may report not_ready for a bit. Poll with backoff.
   const TXN_LOOKUP_ATTEMPTS = 5;
@@ -196,6 +209,9 @@ const ProtonPremium = (() => {
     const local = await browser.storage.local.get([...SYNCED_KEYS, ...LOCAL_ONLY_KEYS]);
     let synced = {};
     let syncedTombstone = null;
+    // When a synced key of the wrong shape is set aside: the time of its last
+    // definite answer, which still counts as license history (see below).
+    let syncedAnswerAt = 0;
     // Sync storage is an ADOPTION source for a license activated on another
     // device (or before a reinstall). Local state is authoritative on this
     // device: only look at sync when no license is known locally AND none
@@ -207,6 +223,17 @@ const ProtonPremium = (() => {
       try { synced = await browser.storage.sync.get(SYNCED_KEYS); } catch (e) { /* no sync */ }
       if (synced[KEY_CLEARED]) {
         syncedTombstone = synced;
+        synced = { [KEY_TRIAL_END]: synced[KEY_TRIAL_END], [KEY_EVER_LICENSED]: synced[KEY_EVER_LICENSED] };
+      } else if (synced[KEY_LICENSE] && !_storedKeyUsable(synced[KEY_LICENSE])) {
+        // Another device holds a key the proxy cannot answer for: not adopted,
+        // or this device would send it for good too. Its trial and license
+        // history still count, so the trial is not offered again: a copy in
+        // the 1.14.x shape has no _licEverLicensed, only the answer itself,
+        // which the upgrade below turns into that history.
+        debugLog('[ProtonPremium] Not adopting a synced key of the wrong shape');
+        if (synced[KEY_LAST_VALIDATED] > 0 || synced[KEY_LAST_STATUS]) {
+          syncedAnswerAt = synced[KEY_LAST_VALIDATED] > 0 ? synced[KEY_LAST_VALIDATED] : Date.now();
+        }
         synced = { [KEY_TRIAL_END]: synced[KEY_TRIAL_END], [KEY_EVER_LICENSED]: synced[KEY_EVER_LICENSED] };
       }
     }
@@ -231,9 +258,9 @@ const ProtonPremium = (() => {
     _lastNudgeAt      = _finiteOr0(local[KEY_LAST_NUDGE]);
 
     // Upgrade from 1.14.x, which had none of the new keys. This must read
-    // _lastValidatedAt BEFORE the adoption below zeroes it. A missing
-    // _licNextCheckAt needs nothing here: it means due, so every existing
-    // license is checked once after the update.
+    // _lastValidatedAt BEFORE the adoption below, or the drop of a key of the
+    // wrong shape, zeroes it. A missing _licNextCheckAt needs nothing here: it
+    // means due, so every existing license is checked once after the update.
     const absent = k => local[k] === undefined && synced[k] === undefined;
     const hadAnswer = _lastValidatedAt > 0 || !!_lastStatus;
     let migrated = false;
@@ -245,10 +272,20 @@ const ProtonPremium = (() => {
       const clearedAt = _cleared || (syncedTombstone && syncedTombstone[KEY_CLEARED]) || 0;
       const clearReason = _cleared ? _lastError : syncedTombstone && syncedTombstone[KEY_LAST_ERROR];
       // Not for not_found or wrong_product clears: that key was never a license.
-      if (hadAnswer || (clearedAt && EVER_LICENSED_CLEARS.has(clearReason))) {
-        _everLicensed = _lastValidatedAt || clearedAt || Date.now();
+      if (hadAnswer || syncedAnswerAt || (clearedAt && EVER_LICENSED_CLEARS.has(clearReason))) {
+        _everLicensed = _lastValidatedAt || syncedAnswerAt || clearedAt || Date.now();
         migrated = true;
       }
+    }
+
+    // A key stored here that the proxy cannot answer for: dropped, with a
+    // reason the options page explains (enter the subscription ID again),
+    // after the upgrade above has kept its license history and before
+    // anything confirms or adopts it. The drop saves that history too.
+    if (_licenseKey && !_storedKeyUsable(_licenseKey)) {
+      debugLog('[ProtonPremium] Dropping a stored key of the wrong shape:', typeof _licenseKey,
+        typeof _licenseKey === 'string' ? 'length ' + _licenseKey.length : '');
+      await _dropLicense('license_malformed');
     }
 
     // Adopted a synced license: persist it locally right away (so this device

@@ -91,15 +91,18 @@ const OWN = [MAIN, SECOND, PROTON, QUIET];
  * answers, by address (anything else: no key); `mapped` the addresses whose
  * key the unlock put in addressKeyMap.
  */
-function builder({ published = {},
+function builder({ published = {}, answers = {},
   mapped = ['me@example.com', 'second@example.org', 'first.last@proton.me', 'quiet@example.org'] } = {}) {
-  const world = { lookups: [], modulus: 0, invalidated: [] };
+  const world = { lookups: [], cacheModes: [], modulus: 0, invalidated: [] };
   const addressKeyMap = Object.fromEntries(mapped.map((e) => [e, KEYS[e]]));
   const account = { id: 'acc1', addressKeyMap, decryptedKeys: Object.values(addressKeyMap) };
-  const { _buildSendPackages } = sandbox(['_buildSendPackages'], {
+  const { _buildSendPackages } = sandbox(['_mailEncryptionKeys', '_buildSendPackages'], {
     request: async (accountId, method, path, opts) => {
       if (path === 'core/v4/keys') {
         world.lookups.push(opts.params.Email);
+        world.cacheModes.push(opts.cache);
+        // A listed answer goes back as it is, null included.
+        if (Object.prototype.hasOwnProperty.call(answers, opts.params.Email.toLowerCase())) return answers[opts.params.Email.toLowerCase()];
         const key = published[opts.params.Email.toLowerCase()];
         return { Code: 1000, RecipientType: key ? 1 : 2, Keys: key ? [{ Flags: 3, PublicKey: key.toPublic().armor() }] : [] };
       }
@@ -241,6 +244,71 @@ describe('outside recipients are unchanged', () => {
     expect(pkg(packages, 4).Addresses).toEqual({ 'someone@example.net': { Type: 4, Signature: 0 } });
     expect(world.lookups).toEqual(['friend@example.net', 'someone@example.net']);
   });
+
+  it('every recipient key lookup bypasses the browser cache (key-lookup-cache.test.js)', async () => {
+    const { build, world } = builder({ published: { 'friend@example.net': KEYS['friend@example.net'] } });
+    await build(['friend@example.net', 'someone@example.net']);
+    expect(world.lookups).toEqual(['friend@example.net', 'someone@example.net']);
+    expect(world.cacheModes).toEqual(['no-cache', 'no-cache']);
+  });
+});
+
+describe('which published keys a mail may be encrypted to, as Proton\'s clients pick them', () => {
+  // Proton's key flags: 1 not compromised, 2 not obsolete, 4 no encryption
+  // for email, 8 no signature expected. An address with "No E2EE mail" has 4
+  // on every key (WebClients keyFlags.ts).
+  const pub = (email) => KEYS[email].toPublic().armor();
+  const keysAnswer = (RecipientType, keys) => ({ Code: 1000, RecipientType, Keys: keys });
+
+  it('an outside recipient (RecipientType 2) is external, even when keys come with the answer', async () => {
+    const { build } = builder({ answers: { 'friend@example.net': keysAnswer(2, [{ Flags: 3, PublicKey: pub('friend@example.net') }]) } });
+    expect(types(await build(['friend@example.net']))).toEqual(['4:friend@example.net']);
+  });
+
+  it('a Proton address with end-to-end encryption off for mail is sent to as an outside one, with a password as Encrypted-Outside', async () => {
+    const answers = { 'friend@example.net': keysAnswer(1, [{ Flags: 15, PublicKey: pub('friend@example.net') }]) };
+    expect(types(await builder({ answers }).build(['friend@example.net']))).toEqual(['4:friend@example.net']);
+    const withPassword = await builder({ answers }).build(['friend@example.net'], { sendOptions: { eoPassword: 'correct horse' } });
+    expect(types(withPassword)).toEqual(['2:friend@example.net']);
+  });
+
+  it('a key flagged "no encryption for email" is passed over for the next one', async () => {
+    const { build } = builder({ answers: { 'friend@example.net': keysAnswer(1, [
+      { Flags: 7, PublicKey: pub('quiet@example.org') }, { Flags: 3, PublicKey: pub('friend@example.net') }]) } });
+    const packages = await build(['friend@example.net']);
+    expect(types(packages)).toEqual(['1:friend@example.net']);
+    const packet = pkg(packages, 1).Addresses['friend@example.net'].BodyKeyPacket;
+    expect(await opens(packet, KEYS['friend@example.net'])).toBe(true);
+    expect(await opens(packet, KEYS['quiet@example.org'])).toBe(false);
+  });
+
+  it('an obsolete key is never encrypted to: the next current one is used', async () => {
+    const { build } = builder({ answers: { 'friend@example.net': keysAnswer(1, [
+      { Flags: 1, PublicKey: pub('quiet@example.org') }, { Flags: 3, PublicKey: pub('friend@example.net') }]) } });
+    const packet = pkg(await build(['friend@example.net']), 1).Addresses['friend@example.net'].BodyKeyPacket;
+    expect(await opens(packet, KEYS['friend@example.net'])).toBe(true);
+    expect(await opens(packet, KEYS['quiet@example.org'])).toBe(false);
+  });
+
+  it('a Proton address whose mail keys are all obsolete is refused, as Proton refuses it, never sent in clear', async () => {
+    const { build } = builder({ answers: { 'friend@example.net': keysAnswer(1, [{ Flags: 1, PublicKey: pub('friend@example.net') }]) } });
+    await expect(build(['friend@example.net'])).rejects.toThrow('RECIPIENT_ADDRESS_DISABLED');
+  });
+
+  // Proton reads a missing Flags as 0 (hasBit on undefined), so such a key is
+  // obsolete there and not valid for sending: refused, as Proton refuses it.
+  it('a key without Flags counts as obsolete, as in Proton: the send is refused, never sent in clear', async () => {
+    const { build } = builder({ answers: { 'friend@example.net': keysAnswer(1, [{ PublicKey: pub('friend@example.net') }]) } });
+    await expect(build(['friend@example.net'])).rejects.toThrow('RECIPIENT_ADDRESS_DISABLED');
+  });
+
+  // Type 4 carries the body key in clear: only Proton saying "no key" makes a
+  // recipient external. An answer that is no object says nothing.
+  it.each([['null', null], ['a string', 'oops'], ['a number', 0]])(
+    'an answer that is no object (%s) is unknown: the send is refused, never sent as external', async (_, answer) => {
+      const { build } = builder({ answers: { 'friend@example.net': answer } });
+      await expect(build(['friend@example.net'])).rejects.toThrow('RECIPIENT_KEYS_UNAVAILABLE');
+    });
 });
 
 describe('an Encrypted-Outside password and an expiry concern outside recipients only', () => {

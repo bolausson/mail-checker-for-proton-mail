@@ -369,7 +369,8 @@ describe('wiring: the call sites outside diag.js', () => {
   it('sign-in errors print cleaned, with code and status', () => {
     expect(body(AUTH, '_apiError')).toContain('err.status = status;');
     expect(AUTH).not.toContain("'Error:', body.Error");
-    expect(BACKGROUND.match(/console\.error\('\[ProtonMailChecker\] [^']*failed:', _signInErrorForLog\(err\)\)/g) || []).toHaveLength(4);
+    // Add account, verified sign-in, security key, 2FA, mailbox password.
+    expect(BACKGROUND.match(/console\.error\('\[ProtonMailChecker\] [^']*failed:', _signInErrorForLog\(err\)\)/g) || []).toHaveLength(5);
     for (const label of ['Could not fetch email:', 'Key unlock failed:', 'Mailbox password submission failed:', 'Phishing report API call failed:']) {
       expect(ACCOUNTS).toMatch(new RegExp(label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + "', _errForLog\\("));
     }

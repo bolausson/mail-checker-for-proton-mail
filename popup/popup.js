@@ -174,6 +174,7 @@
   let replyDriveShare = null;   // PopupDriveShare controller for the reply/forward editor
   const _labelCache = {}; // accountId -> { labels: [], folders: [] }
   let _focusedIndex = -1;
+  let _focusedId = null; // the message the j/k selection is on
   let _undoTimer = null;
   let _undoCallback = null;
   let _pendingOptimistic = []; // { ids?, conversationIds?, action, snapshot }
@@ -654,6 +655,9 @@
       // encrypt for a recipient, so nothing was sent.
       case 'RECIPIENT_KEYS_UNAVAILABLE':
       case 'RECIPIENT_KEYS_UNREADABLE': return ProtonI18n.t('recipientKeysUnavailable');
+      // A Proton address none of whose keys may be used any more: Proton's
+      // own composer refuses it too (PRIMARY_CANNOT_SEND).
+      case 'RECIPIENT_ADDRESS_DISABLED': return ProtonI18n.t('recipientAddressDisabled');
       // Proton rejected the send and kept rejecting it through every retry. Its
       // own text says to sign out and back in, which is wrong and would cost a
       // re-login for nothing.
@@ -1151,10 +1155,20 @@
     if (mailboxPwdForm) mailboxPwdForm.classList.add('hidden');
   }
 
+  // The 2FA or mailbox-password step the form shows. A new step (another
+  // sign-in, after Cancel or Back while a check was still out) starts with its
+  // button usable, and a check of a step the user left no longer turns it back
+  // on while the new step's own check is out.
+  let _twofaStepGen = 0;
+  let _mailboxStepGen = 0;
+
   function showMailboxPasswordForm() {
     loginForm.classList.add('hidden');
     _hideAll2FAForms();
     if (!mailboxPwdForm) return;
+    _mailboxStepGen++;
+    btnMailboxPwdSubmit.disabled = false;
+    btnMailboxPwdSubmit.textContent = ProtonI18n.t('unlock');
     mailboxPwdForm.classList.remove('hidden');
     loginError.classList.add('hidden');
     mailboxPwdInput.value = '';
@@ -1164,6 +1178,9 @@
   function show2FAForm() {
     loginForm.classList.add('hidden');
     _hideAll2FAForms();
+    _twofaStepGen++;
+    btnTwofaSubmit.disabled = false;
+    btnTwofaSubmit.textContent = ProtonI18n.t('verify');
     twofaForm.classList.remove('hidden');
     loginError.classList.add('hidden');
     twofaCode.value = '';
@@ -1189,7 +1206,28 @@
     showFIDO2Info();
   }
 
+  /**
+   * The verification tab took the sign-in over (a CAPTCHA, or Proton's check
+   * of the new session by a code sent by email or SMS): the user finishes it
+   * there, and the background reopens the popup on success. The sign-in form
+   * is no longer the user's to finish here: without dropping it, its close
+   * saved it again, and every later open landed in the Accounts view until a
+   * sign-in succeeded (MC-084). Some Firefox builds don't auto-close the popup
+   * when a tab opens: closed explicitly so the user isn't left looking
+   * through it at the page.
+   */
+  function _handOffToVerificationTab() {
+    _clearAccountDraft();
+    _showingAccounts = false;
+    setTimeout(() => { try { window.close(); } catch (_) {} }, 100);
+  }
+
   async function handleAddAccount() {
+    // One sign-in at a time: the disabled button stops a second click, not
+    // Enter or key repeat in the password field. A second sign-in would replace
+    // the first, whose verification tab then waits for a challenge the
+    // background no longer does.
+    if (btnLoginSubmit.disabled) return;
     const username = loginUsername.value.trim();
     const password = loginPassword.value;
     if (!username || !password) return;
@@ -1198,6 +1236,9 @@
     btnLoginSubmit.textContent = ProtonI18n.t('signingIn');
     loginError.classList.add('hidden');
 
+    // Handed to the verification tab: the popup is closing, and the form stays
+    // as it is meanwhile.
+    let handedOff = false;
     try {
       const result = await browser.runtime.sendMessage({
         type: 'ADD_ACCOUNT', username, password,
@@ -1220,19 +1261,20 @@
       }
 
       if (result.needsCaptcha && result.humanVerificationToken) {
-        // Open account.proton.me with hash: content script injects CAPTCHA iframe
-        const methods = (result.verificationMethods || ['captcha']).join(',');
+        // Open account.proton.me with hash: content script injects CAPTCHA iframe.
+        // No method named is a CAPTCHA, as for the background's tab: an empty
+        // methods= value is not taken over by the page.
+        const list = Array.isArray(result.verificationMethods) && result.verificationMethods.length
+          ? result.verificationMethods : ['captcha'];
+        const methods = list.join(',');
         const captchaUrl = 'https://account.proton.me/login#ext-captcha=' +
           encodeURIComponent(result.humanVerificationToken) +
           '&methods=' + encodeURIComponent(methods);
         browser.tabs.create({ url: captchaUrl });
         loginError.textContent = ProtonI18n.t('captchaRequired');
         loginError.classList.remove('hidden');
-        // The CAPTCHA tab takes over; the user finishes the flow there
-        // and the BG reopens the popup on success. Some Firefox builds
-        // don't auto-close the popup on tabs.create. Close explicitly
-        // so the user isn't left looking through it at the puzzle.
-        setTimeout(() => { try { window.close(); } catch (_) {} }, 100);
+        _handOffToVerificationTab();
+        handedOff = true;
         return;
       }
 
@@ -1253,15 +1295,20 @@
       loginError.textContent = ProtonI18n.t('loginFailed') + ': ' + err.message;
       loginError.classList.remove('hidden');
     } finally {
-      btnLoginSubmit.disabled = false;
-      btnLoginSubmit.textContent = ProtonI18n.t('signIn');
+      if (!handedOff) {
+        btnLoginSubmit.disabled = false;
+        btnLoginSubmit.textContent = ProtonI18n.t('signIn');
+      }
     }
   }
 
   async function handle2FASubmit() {
+    // One code at a time, as for the sign-in (Enter in the field is no click).
+    if (btnTwofaSubmit.disabled) return;
     const code = twofaCode.value.trim();
     if (!code || code.length < 6) return;
 
+    const step = _twofaStepGen;
     btnTwofaSubmit.disabled = true;
     btnTwofaSubmit.textContent = ProtonI18n.t('verifying');
     loginError.classList.add('hidden');
@@ -1270,6 +1317,10 @@
       const result = await browser.runtime.sendMessage({
         type: 'SUBMIT_2FA', code,
       });
+
+      // Cancelled while the code was checked: Cancel won, and the popup has
+      // already gone back, so there is nothing to show.
+      if (result.error === 'SIGN_IN_CANCELLED') return;
 
       if (result.error) {
         // If the half-session expired (popup closed during 2FA), restart login
@@ -1295,6 +1346,14 @@
         return;
       }
 
+      // Proton wants the new session verified (a code by email or SMS): the
+      // background has opened the verification tab, which takes it from here.
+      if (result.needsVerification) {
+        twofaCode.value = '';
+        _handOffToVerificationTab();
+        return;
+      }
+
       // Success
       _clearAccountDraft();
       loginUsername.value = '';
@@ -1308,16 +1367,21 @@
       loginError.textContent = ProtonI18n.t('twoFaFailed') + ': ' + err.message;
       loginError.classList.remove('hidden');
     } finally {
-      btnTwofaSubmit.disabled = false;
-      btnTwofaSubmit.textContent = ProtonI18n.t('verify');
+      // Not when the user left this step meanwhile: the form shows another one.
+      if (step === _twofaStepGen) {
+        btnTwofaSubmit.disabled = false;
+        btnTwofaSubmit.textContent = ProtonI18n.t('verify');
+      }
     }
   }
 
   async function handleMailboxPasswordSubmit() {
-    if (!mailboxPwdForm) return;
+    // One mailbox password at a time, as for the sign-in.
+    if (!mailboxPwdForm || btnMailboxPwdSubmit.disabled) return;
     const pwd = mailboxPwdInput.value;
     if (!pwd) return;
 
+    const step = _mailboxStepGen;
     btnMailboxPwdSubmit.disabled = true;
     btnMailboxPwdSubmit.textContent = ProtonI18n.t('verifying');
     loginError.classList.add('hidden');
@@ -1326,6 +1390,9 @@
       const result = await browser.runtime.sendMessage({
         type: 'SUBMIT_MAILBOX_PASSWORD', password: pwd,
       });
+
+      // Cancelled while the password was checked (see handle2FASubmit).
+      if (result.error === 'SIGN_IN_CANCELLED') return;
 
       if (result.error) {
         // Half-session expired: restart full login
@@ -1358,6 +1425,13 @@
         return;
       }
 
+      // Proton wants the new session verified (see handle2FASubmit).
+      if (result.needsVerification) {
+        mailboxPwdInput.value = '';
+        _handOffToVerificationTab();
+        return;
+      }
+
       // Success
       _clearAccountDraft();
       loginUsername.value = '';
@@ -1371,8 +1445,11 @@
       loginError.textContent = ProtonI18n.t('loginFailed') + ': ' + err.message;
       loginError.classList.remove('hidden');
     } finally {
-      btnMailboxPwdSubmit.disabled = false;
-      btnMailboxPwdSubmit.textContent = ProtonI18n.t('unlock');
+      // Not when the user left this step meanwhile (see handle2FASubmit).
+      if (step === _mailboxStepGen) {
+        btnMailboxPwdSubmit.disabled = false;
+        btnMailboxPwdSubmit.textContent = ProtonI18n.t('unlock');
+      }
     }
   }
 
@@ -2717,8 +2794,8 @@
     const openSeq = ++_openSeq;
     // Another message, another mail: a reply written here gets its own draft
     // id (_restoreDraft sets the restored one's id after this). Not under an
-    // open compose (a pop-out's deep link under a restored one, Enter on a
-    // compose button): the id is the compose's, which closeCompose clears the
+    // open compose (a pop-out's deep link under a restored one, Enter with a
+    // message selected): the id is the compose's, which closeCompose clears the
     // slot by, and no reply can be written while the compose covers it.
     if (composePanel.classList.contains('hidden')) _draftId = '';
     // readWhileOpen: reopened (draft, pop-out) after this popup marked it
@@ -2797,6 +2874,7 @@
     // This message's own addresses arrive with its From (_populateReplyFrom);
     // until then reply-all must not filter with the last message's list.
     _replyAddresses = [];
+    _replyDeliveredTo = '';
     _wantReplyFrom('');
     replyFromRow.classList.add('hidden');
     previewPanel.classList.remove('hidden');
@@ -3256,22 +3334,27 @@
   // emptied by openPreview. Used to strip ourselves out of reply-all
   // recipients (incl. +alias variants).
   let _replyAddresses = [];
+  // The address the open mail was delivered to, when that list does not have
+  // it as it cannot send: set by _populateReplyFrom, emptied by openPreview.
+  let _replyDeliveredTo = '';
 
-  /** True if `addr` is one of our own addresses (exact or +alias of a base).
-   *  The account's own address (account.email, normally its primary one)
-   *  always counts, so reply-all still drops it and its +aliases when the
-   *  list was refused or failed, as the invitation card does. */
+  /** True if `addr` is one of our own addresses, compared in Proton's
+   *  canonical form (ProtonSenderAlias.canonical): a +alias is its base
+   *  address, and on Proton's own domains n.ame@ is name@, as Proton's
+   *  reply-all compares them. The account's own address (account.email,
+   *  normally its primary one) always counts, so reply-all still drops it and
+   *  its +aliases when the list was refused or failed, as the invitation card
+   *  does. So does the address the open mail was delivered to (its AddressID,
+   *  as Proton's reply-all removes it), also when it cannot send and so is not
+   *  in the list (a free plan's pm.me address). The other addresses outside
+   *  the list are not taken: a disabled one can be in use by a colleague. */
   function _isOwnAddress(addr) {
-    const a = (addr || '').toLowerCase();
-    if (!a) return false;
-    const [local, domain] = a.split('@');
-    const base = (local || '').split('+')[0];
+    const want = ProtonSenderAlias.canonical(addr);
+    if (!want) return false;
     const own = (_replyAddresses || []).map(my => my.Email)
-      .concat((_selectedMsg && _selectedMsg._accountEmail) || []);
-    return own.some(email => {
-      const [myLocal, myDomain] = (email || '').toLowerCase().split('@');
-      return myDomain === domain && (myLocal === local || myLocal === base);
-    });
+      .concat((_selectedMsg && _selectedMsg._accountEmail) || [])
+      .concat(_replyDeliveredTo || []);
+    return own.some(email => !!email && ProtonSenderAlias.canonical(email) === want);
   }
 
   /**
@@ -3822,12 +3905,13 @@
 
   /** pending: the GET_ADDRESSES answer fetchAndShowBody already asked for. */
   async function _populateReplyFrom(msg, accountId, pending, isCurrent) {
+    // Another message opened while an answer loaded, or this one again
+    // (isCurrent, from fetchAndShowBody): that open fills its own.
+    const stillOpen = isCurrent || (() => !!_selectedMsg && _selectedMsg.ID === msg.ID);
     replyPicker.clear();
     try {
       const addresses = await (pending || browser.runtime.sendMessage({ type: 'GET_ADDRESSES', accountId }));
-      // Another message opened while these loaded, or this one again
-      // (isCurrent, from fetchAndShowBody): its own fill sets the From.
-      if (isCurrent ? !isCurrent() : (!_selectedMsg || _selectedMsg.ID !== msg.ID)) return;
+      if (!stillOpen()) return;
       if (!Array.isArray(addresses) || addresses.length === 0) {
         replyFromRow.classList.add('hidden');
         return;
@@ -3882,10 +3966,22 @@
       // was sent to, or (Pro) "Other +alias…".
       replyFromRow.classList.toggle('hidden', !(addresses.length > 1 || plusAlias
         || (isPremium() && addresses.some(ProtonSenderAlias.canCarry))));
+
+      // The address the mail was delivered to, when the list does not have it
+      // as it cannot send (a free plan's pm.me address): reply all leaves it
+      // out too (_isOwnAddress), so Reply, Reply all and Forward wait for it.
+      // Asked only then; the From above never needs it.
+      if (msg.AddressID && !addresses.some(a => a.ID === msg.AddressID)) {
+        let found = null;
+        try {
+          found = await browser.runtime.sendMessage({ type: 'GET_ADDRESS_EMAIL', accountId, addressId: msg.AddressID });
+        } catch (_) { /* best-effort: reply all then leaves out the listed addresses */ }
+        if (stillOpen() && found && typeof found.email === 'string') _replyDeliveredTo = found.email;
+      }
     } catch (e) {
-      // The same open check as above: a superseded open's failure must not
-      // hide the From of the message opened again.
-      if (isCurrent ? isCurrent() : (_selectedMsg && _selectedMsg.ID === msg.ID)) replyFromRow.classList.add('hidden');
+      // A superseded open's failure must not hide the From of the message
+      // opened again.
+      if (stillOpen()) replyFromRow.classList.add('hidden');
     }
   }
 
@@ -4537,6 +4633,10 @@
   // from their password manager) ---
 
   let _accountDraftDebounce = null;
+  // This popup window saved the stored draft or restored it. Only then may it
+  // drop the draft when it leaves the Accounts view: another window showing
+  // the inbox (the pop-out, a compose window) never touches it.
+  let _ownsAccountDraft = false;
 
   function _scheduleAccountDraftSave() {
     clearTimeout(_accountDraftDebounce);
@@ -4544,21 +4644,28 @@
   }
 
   function _saveAccountDraft() {
-    // Only persist while the user is in the Accounts state. Once they
-    // navigate away (back to inbox, success, etc.) the draft is cleared.
-    if (!_showingAccounts) return;
-    // Only save the basic login form (not 2FA / mailbox-pwd). Those
-    // have their own pending state handled by the background.
-    if (loginForm.classList.contains('hidden')) return;
+    // A 2FA, security-key or mailbox-password step on screen, also one shown
+    // when the popup opened: those have their own pending state in the
+    // background, and the stored draft stays as it is.
+    if (!stateAccounts.classList.contains('hidden') && loginForm.classList.contains('hidden')) return;
+    // Only persist while the user is in the Accounts state. Once they leave
+    // it (Back, a sign-in that succeeded, a Refresh or any render that shows
+    // the inbox), the draft this window keeps goes too: kept, it brought
+    // every later open back to the Accounts view (MC-084).
+    if (!_showingAccounts || stateAccounts.classList.contains('hidden')) {
+      if (_ownsAccountDraft) _clearAccountDraft();
+      return;
+    }
     // Persist the username only: passwords must never touch storage.
     // The user re-types the password on the next popup open; saving
     // just the username covers the common Bitwarden-copy-paste pattern
     // ("typed user, popup closed, reopened to paste password").
     const u = loginUsername.value;
     if (!u) {
-      browser.storage.local.remove('popupAccountDraft').catch(() => {});
+      _clearAccountDraft();
       return;
     }
+    _ownsAccountDraft = true;
     browser.storage.local.set({
       popupAccountDraft: { username: u, savedAt: Date.now() },
     }).catch(() => {});
@@ -4566,6 +4673,7 @@
 
   function _clearAccountDraft() {
     clearTimeout(_accountDraftDebounce);
+    _ownsAccountDraft = false;
     browser.storage.local.remove('popupAccountDraft').catch(() => {});
   }
 
@@ -4575,6 +4683,7 @@
     catch (e) { return false; }
     const draft = stored && stored.popupAccountDraft;
     if (!draft || !draft.username) return false;
+    _ownsAccountDraft = true;
     // Auto-open the Accounts view with the username pre-filled so the
     // user can paste their password without re-typing the address. The
     // password is never stored. Focus it for the user.
@@ -5490,6 +5599,10 @@
   });
 
   async function handleSendReply(andArchive) {
+    // One send at a time: pointer-events: none stops a second click, not a
+    // key (Space, or Enter now that buttons take it), and the background does
+    // not drop a second SEND_REPLY.
+    if (previewReply.classList.contains('reply-sending')) return;
     const replyHtml = _settings.replyFormat === 'html';
     // Put back any quote URLs we parked while composing, so the recipient's
     // copy of the conversation is intact even though we declined to fetch them.
@@ -6773,6 +6886,7 @@
       // The list stays up, sized to the banner, when it holds one.
       messageList.classList.toggle('hidden', !licenseBanner);
       messageList.classList.toggle('license-banner-only', !!licenseBanner);
+      _restoreFocusedMessage();
       return;
     }
 
@@ -6981,6 +7095,7 @@
         _syncCollapseAllBtn();
       });
     }
+    _restoreFocusedMessage();
   }
 
   // --- Sender Avatars ---
@@ -7808,11 +7923,23 @@
     items.forEach(el => el.classList.remove('focused'));
     if (index >= 0 && index < items.length) {
       _focusedIndex = index;
+      _focusedId = items[index].dataset.messageId;
       items[index].classList.add('focused');
       items[index].scrollIntoView({ block: 'nearest' });
     } else {
       _focusedIndex = -1;
+      _focusedId = null;
     }
+  }
+
+  /** After the list is rebuilt (a poll, a filter), the j/k selection is on
+   *  the message it was on, wherever that now sits, or gone with it: its old
+   *  row would now open another message on Enter. */
+  function _restoreFocusedMessage() {
+    if (_focusedIndex < 0) return;
+    const items = getFlatMessageItems();
+    _focusedIndex = items.findIndex(el => el.dataset.messageId === _focusedId);
+    if (_focusedIndex >= 0) items[_focusedIndex].classList.add('focused');
   }
 
   function getFocusedMessage() {
@@ -7824,6 +7951,14 @@
         : null;
     }
     return null;
+  }
+
+  /** j/k move the selection: a button a click left focused (Chrome, and
+   *  Firefox on Windows and Linux, focus a clicked button) must not take the
+   *  Enter that follows, which belongs to the selection. */
+  function _blurFocusedControl() {
+    const el = document.activeElement;
+    if (el && el !== document.body && typeof el.blur === 'function') el.blur();
   }
 
   document.addEventListener('keydown', async (e) => {
@@ -7847,6 +7982,7 @@
     switch (e.key) {
       case 'j': // Next message
         e.preventDefault();
+        _blurFocusedControl();
         if (items.length > 0) {
           setFocusedIndex(Math.min(_focusedIndex + 1, items.length - 1));
         }
@@ -7854,15 +7990,22 @@
 
       case 'k': // Previous message
         e.preventDefault();
+        _blurFocusedControl();
         if (items.length > 0) {
           setFocusedIndex(Math.max(_focusedIndex - 1, 0));
         }
         break;
 
       case 'Enter': { // Open preview
-        e.preventDefault();
+        // A focused button or link takes Enter itself (a button also takes
+        // Space; a link does not, and a role="button" element takes neither
+        // unless it handles them, which the popup has none of today); the
+        // page opens the selected message only.
+        if (e.target.closest && e.target.closest('button, a[href], [role="button"]')) break;
         const msg = getFocusedMessage();
-        if (msg) openPreview(msg);
+        if (!msg) break;
+        e.preventDefault();
+        openPreview(msg);
         break;
       }
 
@@ -7959,6 +8102,12 @@
       if (mbxRes && mbxRes.pending) {
         showState('accounts');
         showMailboxPasswordForm();
+        // Back from Proton's verification, whose lookup showed the mailbox
+        // password wrong: said here, as after a wrong one typed in this form.
+        if (mbxRes.wrongPassword) {
+          loginError.textContent = ProtonI18n.t('mailboxPasswordFailed');
+          loginError.classList.remove('hidden');
+        }
       } else {
         loadState();
       }

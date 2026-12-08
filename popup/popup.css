@@ -84,6 +84,26 @@ body.standalone {
   font-weight: 600;
 }
 
+/* The name followed by a small "(unofficial)", flowing as one run of text:
+   on one line when the popup is wide, otherwise "(unofficial)" wraps under
+   the name or joins the name's own second line. The block's 10px font and
+   the tight line height keep two lines within the height of the header's
+   icon buttons (28px), so the header is no taller than before. */
+.header-brand {
+  font-size: 10px;
+  line-height: 1.15;
+  min-width: 0;
+}
+
+.header-brand .header-title {
+  display: inline;
+}
+
+.header-unofficial {
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
 .header-right {
   display: flex;
   gap: 4px;

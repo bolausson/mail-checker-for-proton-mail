@@ -39,7 +39,13 @@
   <header class="header">
     <div class="header-left">
       <img src="../icons/icon-32.png" alt="" class="header-icon">
-      <h1 class="header-title" data-i18n="protonMail">Proton Mail</h1>
+      <!-- "(unofficial)" belongs to the name, as Proton recommends for an app
+           that is not theirs; it stays English like the name (and the manifest
+           name). Under the name, so the header keeps its width and height. -->
+      <div class="header-brand">
+        <h1 class="header-title" data-i18n="protonMail">Mail Checker for Proton Mail</h1>
+        <span class="header-unofficial">(unofficial)</span>
+      </div>
     </div>
     <div class="header-right">
       <button id="btn-account" class="icon-btn" data-i18n-title="accounts" title="Accounts">

@@ -297,9 +297,10 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
   }
 
   /** Authenticated fetch using a specific session (Bearer token). */
-  async function _authFetch(method, path, uid, accessToken, data) {
+  async function _authFetch(method, path, uid, accessToken, data, extraHeaders) {
     const url = `${BASE_URL}/${path}`;
     const headers = ProtonConfig.buildHeaders(uid, accessToken);
+    if (extraHeaders) Object.assign(headers, extraHeaders);
 
     const opts = { method, headers, credentials: 'omit' };
     if (data) opts.body = JSON.stringify(data);
@@ -312,17 +313,111 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
     return resp.json();
   }
 
+  // --- Ending a session nobody will use again ---
+
+  // How long ending a session may take before the caller goes on: removing an
+  // account waits for it.
+  const END_SESSION_TIMEOUT_MS = 10 * 1000;
+
+  /** DELETE auth/v4 with the session's own UID and access token. Reads the
+   *  body only on a failure: a success may carry none. */
+  async function _deleteSession(uid, accessToken) {
+    const resp = await fetch(`${BASE_URL}/auth/v4`, {
+      method: 'DELETE', headers: ProtonConfig.buildHeaders(uid, accessToken), credentials: 'omit',
+    });
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => ({}));
+      throw _apiError(body, resp.status);
+    }
+  }
+
+  /**
+   * End a Proton session that nobody will use again (an account removed, a
+   * session replaced by a new sign-in, a sign-in cancelled or refused), so it
+   * does not stay in the user's session list, counting toward Proton's limit,
+   * until it expires. DELETE auth/v4 with that session's own UID and access
+   * token, as Proton's clients do (revoke() in WebClients
+   * packages/shared/lib/api/auth.ts). On a 401 the access token has run out
+   * (it lasts about 30 minutes): refreshed once with the session's refresh
+   * token, then sent again. The refreshed tokens are used for nothing else.
+   * Best effort: never throws, gives up after END_SESSION_TIMEOUT_MS, and the
+   * diagnostic log gets only the reason and the outcome.
+   *
+   * @param {{uid: string, accessToken: string, refreshToken?: string}} session
+   * @param {string} reason - removed, superseded, cancelled, refused, abandoned
+   * @returns {Promise<{ok: boolean, refreshed?: boolean, timedOut?: boolean, status?: number, code?: number}>}
+   */
+  async function endSession(session, reason) {
+    const uid = session && session.uid;
+    const accessToken = session && session.accessToken;
+    const refreshToken = session && session.refreshToken;
+    let outcome;
+    if (!uid || !accessToken) {
+      outcome = { ok: false };
+    } else {
+      const attempt = async () => {
+        try {
+          await _deleteSession(uid, accessToken);
+          return { ok: true };
+        } catch (err) {
+          if (!(err && err.status === 401 && refreshToken)) throw err;
+          const fresh = await refreshSession(uid, refreshToken);
+          await _deleteSession(uid, fresh.accessToken);
+          return { ok: true, refreshed: true };
+        }
+      };
+      let timer;
+      try {
+        outcome = await Promise.race([attempt(), new Promise((resolve) => {
+          timer = setTimeout(() => resolve({ ok: false, timedOut: true }), END_SESSION_TIMEOUT_MS);
+        })]);
+      } catch (err) {
+        outcome = { ok: false, status: err && err.status, code: err && err.code };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    try {
+      if (typeof ProtonDiag !== 'undefined') ProtonDiag.record('session.end', { reason, ...outcome });
+    } catch (_) { /* the log must never break this */ }
+    return outcome;
+  }
+
   // --- Main login flow ---
+
+  // Proton's HUMAN_VERIFICATION_REQUIRED (API_CUSTOM_ERROR_CODES).
+  const HUMAN_VERIFICATION_CODE = 9001;
+  // The token types Proton's verification page reports (applications/verify):
+  // each is the method the user completed there.
+  const VERIFICATION_TOKEN_TYPES = new Set(['captcha', 'email', 'sms', 'ownership-email', 'ownership-sms']);
+
+  /**
+   * A verification answer as the two headers Proton reads (WebClients
+   * getVerificationHeaders): the solved token and its type. A bare string
+   * is a solved CAPTCHA, as before the type travelled with it. Null for
+   * none, or for a type the verification page never reports.
+   */
+  function _verificationHeaders(hv) {
+    const answer = typeof hv === 'string' ? { token: hv, type: 'captcha' } : hv;
+    if (!answer || typeof answer.token !== 'string' || !answer.token) return null;
+    if (!VERIFICATION_TOKEN_TYPES.has(answer.type)) return null;
+    return {
+      'x-pm-human-verification-token': answer.token,
+      'x-pm-human-verification-token-type': answer.type,
+    };
+  }
 
   /**
    * Perform full SRP login.
    *
    * @param {string} username - Proton Mail username or email.
    * @param {string} password - Login password.
-   * @param {string} [captchaToken] - CAPTCHA solution token for human verification.
+   * @param {string|{token: string, type: string}} [hv] - a solved human
+   *   verification for POST auth/v4: the token and the type Proton's page
+   *   reported (a bare string is a CAPTCHA token).
    * @returns {Object} Session info with UID, tokens, keyPassword, etc.
    */
-  async function login(username, password, captchaToken) {
+  async function login(username, password, hv) {
     debugLog('[ProtonAuth] Starting SRP login');
 
     // Step 1: Get auth info
@@ -349,12 +444,8 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
     const proofs = await generateProofs(modulusBytes, serverEphemeralBytes, hashedPassword);
     debugLog('[ProtonAuth] SRP proofs generated');
 
-    // Step 6: Authenticate (include CAPTCHA headers if provided)
-    const authHeaders = {};
-    if (captchaToken) {
-      authHeaders['x-pm-human-verification-token'] = captchaToken;
-      authHeaders['x-pm-human-verification-token-type'] = 'captcha';
-    }
+    // Step 6: Authenticate (with the solved verification, if there is one)
+    const authHeaders = _verificationHeaders(hv) || {};
     const auth = await _fetch('POST', 'auth/v4', {
       Username: username,
       ClientEphemeral: proofs.clientEphemeral,
@@ -400,8 +491,15 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
       };
     }
 
-    // Step 10: Complete login (fetch key salts, derive key password)
-    return _completeLogin(auth, password);
+    // Step 10: Complete login (fetch key salts, derive key password). If that
+    // fails, nothing holds the session Proton just created (no 2FA or mailbox
+    // step keeps it for a retry): it is ended, not left until it expires.
+    // A user lookup Proton wants verified first is no failure: _completeLogin
+    // returns that step, and the caller keeps the session for it.
+    return _completeLogin(auth, password).catch((err) => {
+      endSession({ uid: auth.UID, accessToken: auth.AccessToken, refreshToken: auth.RefreshToken }, 'refused');
+      throw err;
+    });
   }
 
   /**
@@ -428,6 +526,11 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
       debugLog('[ProtonAuth] Token refresh after 2FA not needed or failed:', e.message);
       // Continue with existing tokens: they may still be valid
     }
+    // Keep the half-session current: the caller still holds this object if
+    // anything below fails, and a cancel or a refusal ends the session with
+    // these tokens, as the ones it was created with may be gone by now.
+    partialSession.accessToken = accessToken;
+    partialSession.refreshToken = refreshToken;
 
     // Two-password accounts: tokens are now valid (2FA scope cleared) but
     // the SRP login password still doesn't unlock keys. Defer to the
@@ -473,6 +576,9 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
     } catch (e) {
       debugLog('[ProtonAuth] Token refresh after FIDO2 not needed or failed:', e.message);
     }
+    // Keep the half-session current (see submit2FA).
+    partialSession.accessToken = accessToken;
+    partialSession.refreshToken = refreshToken;
 
     if (partialSession.passwordMode === 2) {
       return {
@@ -514,23 +620,63 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
 
   /**
    * Complete login: fetch key salts, derive key password.
+   *
+   * Proton can ask for human verification on the user lookup of a session
+   * it has just created (ownership by a code sent by email or SMS, after a
+   * sign-in it finds risky; go-proton-api d275edd: "it is possible to
+   * trigger HV after successful login"). That is a step, not a failure:
+   * the result then says needsHumanVerification and carries what resuming
+   * needs (the session, the challenge, the password and the salts, in
+   * memory only), and resumeLogin sends the same lookup again on the same
+   * session with the solved verification, as Proton's own clients do
+   * (WebClients withApiHandlers.ts).
+   *
+   * @param {object} auth - { UID, AccessToken, RefreshToken, PasswordMode }
+   * @param {string} password - the password the key passphrases come from
+   * @param {{hv?: {token: string, type: string}, keySalts?: Array}} [opts] -
+   *   a solved verification for the user lookup; key salts fetched before
    */
-  async function _completeLogin(auth, password) {
+  async function _completeLogin(auth, password, opts) {
     const uid = auth.UID;
     const accessToken = auth.AccessToken;
 
-    // Fetch key salts (we now have 'locked' scope)
-    debugLog('[ProtonAuth] Fetching key salts...');
-    const saltsResult = await _authFetch('GET', 'core/v4/keys/salts', uid, accessToken);
-    const keySalts = saltsResult.KeySalts || [];
+    // Fetch key salts (we now have 'locked' scope), unless an earlier try
+    // on this session already did.
+    let keySalts = opts && Array.isArray(opts.keySalts) ? opts.keySalts : null;
+    if (!keySalts) {
+      debugLog('[ProtonAuth] Fetching key salts...');
+      const saltsResult = await _authFetch('GET', 'core/v4/keys/salts', uid, accessToken);
+      keySalts = saltsResult.KeySalts || [];
+    }
 
     // Fetch user info to find primary key
     debugLog('[ProtonAuth] Fetching user info...');
-    const userResult = await _authFetch('GET', 'core/v4/users', uid, accessToken);
+    let userResult;
+    try {
+      userResult = await _authFetch('GET', 'core/v4/users', uid, accessToken, null,
+        opts && opts.hv ? _verificationHeaders(opts.hv) : null);
+    } catch (err) {
+      const details = err && err.code === HUMAN_VERIFICATION_CODE && err.details;
+      if (!details || typeof details.HumanVerificationToken !== 'string' || !details.HumanVerificationToken) throw err;
+      debugLog('[ProtonAuth] The user lookup needs human verification');
+      return {
+        needsHumanVerification: true,
+        humanVerificationToken: details.HumanVerificationToken,
+        verificationMethods: Array.isArray(details.HumanVerificationMethods) ? details.HumanVerificationMethods : [],
+        uid,
+        accessToken,
+        refreshToken: auth.RefreshToken,
+        passwordMode: auth.PasswordMode,
+        _password: password,
+        _keySalts: keySalts,
+      };
+    }
     const user = userResult.User;
 
     if (!user || !user.Keys || user.Keys.length === 0) {
-      throw new Error('No user keys found');
+      const e = new Error('No user keys found');
+      e.code = 'NO_USER_KEYS';
+      throw e;
     }
 
     // Find salt for the primary key we can actually read. A post-quantum
@@ -594,7 +740,46 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
       keyPassword: keyPassword,
       keyPasswords: keyPasswords,
       keySalts: keySalts,
+      // The user lookup just made, for the mailbox-password check of a
+      // two-password sign-in (ProtonAccounts._validateMailboxKey): in memory
+      // only, never stored.
+      _user: user,
     };
+  }
+
+  /**
+   * Finish a sign-in whose user lookup Proton wanted verified: the same
+   * lookup again, on the same half-finished session, with the verification
+   * Proton's page returned (its token and type), then the key passphrases as
+   * in any sign-in. A token is good for this one request only, so each new
+   * 9001 is a new step: another needsHumanVerification result. On a 401 (the
+   * access token ran out while the user fetched the code) the session is
+   * refreshed once and the lookup sent again.
+   *
+   * @param {object} pending - a needsHumanVerification result of _completeLogin
+   * @param {string} token - the verification page's token
+   * @param {string} tokenType - its type (ownership-email, ownership-sms, ...)
+   */
+  async function resumeLogin(pending, token, tokenType) {
+    debugLog('[ProtonAuth] Retrying the user lookup with the verification, type:', tokenType);
+    const hv = { token, type: tokenType };
+    if (!_verificationHeaders(hv)) throw new Error('Unknown verification type');
+    const attempt = () => _completeLogin({
+      UID: pending.uid,
+      AccessToken: pending.accessToken,
+      RefreshToken: pending.refreshToken,
+      PasswordMode: pending.passwordMode,
+    }, pending._password, { hv, keySalts: pending._keySalts });
+    try {
+      return await attempt();
+    } catch (err) {
+      if (!(err && err.status === 401 && pending.refreshToken)) throw err;
+      const fresh = await refreshSession(pending.uid, pending.refreshToken);
+      // Kept current: a cancel or a refusal ends the session with these.
+      pending.accessToken = fresh.accessToken;
+      if (fresh.refreshToken) pending.refreshToken = fresh.refreshToken;
+      return attempt();
+    }
   }
 
   /**
@@ -704,7 +889,9 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
     submit2FA,
     submitFIDO2,
     submitMailboxPassword,
+    resumeLogin,
     refreshSession,
+    endSession,
     // Exported so accounts.js can stamp the server date onto a 401 without
     // duplicating the parsing (and its null handling).
     parseDateHeader: _parseDateHeader,

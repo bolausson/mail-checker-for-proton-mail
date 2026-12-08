@@ -192,6 +192,9 @@ const PopupScribe = (() => {
   }
 
   // ── Run an action and show the result preview panel ──
+  // The failures the error panel offers Retry for (see _runAndPreview).
+  const RETRYABLE = new Set(['GENERATION_FAIL', 'TIMEOUT', 'ANSWER_TOO_LONG', 'RATE_LIMITED']);
+
   async function _runAndPreview(ctx, anchorBtn, actionDef, prompt) {
     const t = _deps.t;
 
@@ -252,6 +255,22 @@ const PopupScribe = (() => {
     if (!res || !res.ok) {
       if (res && res.error === 'ABORTED') { closeOpen(); return; } // user cancelled, no error UI
       _renderError(resultEl, res || {}, t, ctx.locale);
+      // A failure another try can mend: Retry runs the same action with the
+      // same topic, which the user would otherwise have to type again (owner,
+      // 2026-12-05), a rate limit included, once its wait is over. Not for a
+      // refusal or a setting, which a retry cannot change.
+      if (RETRYABLE.has((res && res.error) || 'GENERATION_FAIL')) {
+        _setHtml(footEl, '<button type="button" class="scribe-btn-primary scribe-retry">' + _esc(t('retry')) + '</button>');
+        footEl.classList.remove('hidden');
+        footEl.querySelector('.scribe-retry').addEventListener('click', (e) => {
+          e.preventDefault();
+          _runAndPreview(ctx, anchorBtn, actionDef, prompt);
+        });
+      }
+      // The panel grew (a message of two or three lines, the Retry footer)
+      // since it was placed for "Writing": placed again, or near the bottom
+      // of the popup its footer would end below the edge, out of reach.
+      PopupEditorToolbar.positionPopup(panel, anchorBtn);
       return;
     }
 
@@ -261,9 +280,8 @@ const PopupScribe = (() => {
     pre.className = 'scribe-result-text';
     pre.textContent = text;
     resultEl.appendChild(pre);
-    PopupEditorToolbar.positionPopup(panel, anchorBtn); // grew: re-anchor
-
     footEl.classList.remove('hidden');
+    PopupEditorToolbar.positionPopup(panel, anchorBtn); // grew: re-anchor, footer included
     panel.querySelector('.scribe-discard').addEventListener('click', (e) => { e.preventDefault(); closeOpen(); });
     panel.querySelector('.scribe-insert').addEventListener('click', (e) => {
       e.preventDefault();
@@ -332,6 +350,7 @@ const PopupScribe = (() => {
       case 'HARMFUL':
       case 'REJECTED': msg = t('scribeHarmful'); break;
       case 'TOO_LONG': msg = t('scribeTooLong'); break;
+      case 'ANSWER_TOO_LONG': msg = t('scribeAnswerTooLong'); break;
       case 'PREMIUM_REQUIRED': msg = t('premiumRequired'); break;
       default: msg = t('scribeFailed');
     }

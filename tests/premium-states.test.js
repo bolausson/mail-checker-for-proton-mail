@@ -1522,6 +1522,87 @@ describe('the reason for an automatic clear', () => {
   });
 });
 
+// --- A stored key the proxy cannot answer for ---
+
+describe('a stored key of the wrong shape', () => {
+  // One install sent such a value (10 characters, no sub_ prefix) every 6
+  // hours: the proxy refuses it as invalid_request, and for a confirmed key
+  // that counted as a fault, asked again for good. Made-up values.
+  const JUNK = 'k3x9m2p7qa';
+  const I18N = readFileSync(join(__dirname, '..', 'lib', 'i18n.js'), 'utf-8');
+
+  it('a confirmed one is dropped at start, before any request, with a reason the options page explains', async () => {
+    const w = await start({ local: confirmedState({ _premiumKey: JUNK, _licConfirmedKey: JUNK, _licNextCheckAt: 0, syncEnabled: true }) });
+    expect(validateCalls(w)).toEqual([]);
+    expect(w.local.data._premiumKey).toBe(null);
+    expect(w.local.data._licCleared).toBe(T0);
+    expect(alarmAt(w)).toBe(null);
+    const s = w.P.getStatus();
+    expect(s.keyStored).toBe(false);
+    expect(s.premium).toBe(false);
+    expect(s.clearedReason).toBe('license_malformed');
+    // Its license history still counts, and the removal reaches the other devices.
+    expect(s.trialAvailable).toBe(false);
+    expect(w.sync.data._premiumKey).toBe(null);
+    expect(w.sync.data._licCleared).toBe(T0);
+    // The options page shows err_ + the reason: every language has the text.
+    expect(I18N.match(/\n {6}err_license_malformed: '/g)).toHaveLength(28);
+  });
+
+  it('the same value from a 1.14.x upgrade is dropped too, not confirmed, and its license history is kept', async () => {
+    const w = await start({ local: { ...OLD_ACTIVE, _premiumKey: JUNK, syncEnabled: true } });
+    expect(validateCalls(w)).toEqual([]);
+    expect(w.local.data._premiumKey).toBe(null);
+    expect(w.local.data._licConfirmedKey).toBe(null);
+    expect(w.P.getStatus().clearedReason).toBe('license_malformed');
+    // 1.14.x storage has no _licEverLicensed: the upgrade takes it from the
+    // last answer before the drop forgets that answer, so no trial again, on
+    // this device or on one that starts from the synced copy.
+    expect(w.P.getStatus().trialAvailable).toBe(false);
+    expect(w.local.data._licEverLicensed).toBe(T0 - 10 * DAY);
+    expect(w.sync.data._licEverLicensed).toBe(T0 - 10 * DAY);
+  });
+
+  it('a 1.14.x copy of such a key in sync is not adopted, and its license history still counts', async () => {
+    const w = await start({ sync: { ...OLD_ACTIVE, _premiumKey: JUNK } });
+    expect(validateCalls(w)).toEqual([]);
+    expect(w.local.data._premiumKey).toBeUndefined();
+    expect(w.P.getStatus().trialAvailable).toBe(false);
+    expect(w.local.data._licEverLicensed).toBe(T0 - 10 * DAY);
+  });
+
+  it('one held in sync by another device is not adopted, and nothing is sent', async () => {
+    const w = await start({ sync: confirmedState({ _premiumKey: JUNK, _licConfirmedKey: JUNK }) });
+    expect(validateCalls(w)).toEqual([]);
+    expect(w.local.data._premiumKey).toBeUndefined();
+    const s = w.P.getStatus();
+    expect(s.keyStored).toBe(false);
+    expect(s.clearedReason).toBe(null);
+    // Its trial and license history still count.
+    expect(s.trialAvailable).toBe(false);
+  });
+
+  it('a stored value that is not a string is dropped, and the status can still be read', async () => {
+    const w = await start({ local: confirmedState({ _premiumKey: 1234567890, _licConfirmedKey: 1234567890, _licNextCheckAt: 0 }) });
+    expect(validateCalls(w)).toEqual([]);
+    expect(() => w.P.getStatus()).not.toThrow();
+    expect(w.P.getStatus().clearedReason).toBe('license_malformed');
+  });
+
+  // Guards the check against being too strict: storage up to 1.14.8 holds a
+  // key in the case it was typed (every version trimmed it), and the proxy
+  // reads keys trimmed and lowercased, so such a key works and must stay.
+  it('a real key stored in capitals (kept as typed up to 1.14.8) stays and is checked as stored', async () => {
+    const typed = SUB_A.toUpperCase();
+    const w = boot({ local: { ...OLD_ACTIVE, _premiumKey: typed } });
+    w.proxy.validate = hang;
+    await w.P.init();
+    await settle();
+    expect(w.local.data._premiumKey).toBe(typed);
+    expect(validateCalls(w).map(c => [c.sub, c.reason])).toEqual([[typed, 'refresh']]);
+  });
+});
+
 // --- Premium-change hook ---
 
 describe('the premium-change hook', () => {

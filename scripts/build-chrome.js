@@ -13,6 +13,9 @@
  *                                  .cws-credentials/private-key.pem,
  *                                  matching the public key registered
  *                                  with CWS Verified Uploads)
+ *                                  The build then removes the
+ *                                  mcpm-<x.y.z>-chrome.crx files of
+ *                                  OLDER versions it made before.
  *
  * The canonical Firefox source is unchanged. This script:
  *   1. Copies the source tree (selected directories) into dist/chrome/.
@@ -257,11 +260,51 @@ function signCrx(version) {
   if (!fs.existsSync(producedCrx)) {
     throw new Error('Expected CRX not found at ' + producedCrx);
   }
+  return placeCrx(producedCrx, version, PROJECT_ROOT);
+}
+
+/**
+ * Move the CRX Chrome produced to `dir` as mcpm-<version>-chrome.crx, then
+ * remove the packages of earlier versions there (pruneOldCrx). Returns the
+ * final path.
+ */
+function placeCrx(producedCrx, version, dir) {
   const finalCrxName = `mcpm-${version}-chrome.crx`;
-  const finalCrxPath = path.join(PROJECT_ROOT, finalCrxName);
+  const finalCrxPath = path.join(dir, finalCrxName);
   if (fs.existsSync(finalCrxPath)) fs.unlinkSync(finalCrxPath);
   fs.renameSync(producedCrx, finalCrxPath);
+  pruneOldCrx(dir, finalCrxName);
   return finalCrxPath;
+}
+
+/** [major, minor, patch] of a CRX name this build writes, or null. */
+function crxVersion(name) {
+  const m = /^mcpm-(\d+)\.(\d+)\.(\d+)-chrome\.crx$/.exec(name);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+/**
+ * Remove the CRX files of earlier versions this build left in `dir`, so the
+ * repo folder holds only the current one (owner, 2026-12-05: every release is
+ * on GitHub and in the stores). Only names this build writes are touched,
+ * and only older versions: a newer package (one kept for a release retry
+ * while an older checkout is built) stays. Returns the names removed.
+ */
+function pruneOldCrx(dir, keepName) {
+  const keep = crxVersion(keepName);
+  if (!keep) return [];
+  const older = (v) => {
+    for (let i = 0; i < 3; i++) if (v[i] !== keep[i]) return v[i] < keep[i];
+    return false;
+  };
+  const removed = [];
+  for (const name of fs.readdirSync(dir)) {
+    const v = crxVersion(name);
+    if (!v || name === keepName || !older(v)) continue;
+    fs.unlinkSync(path.join(dir, name));
+    removed.push(name);
+  }
+  return removed;
 }
 
 // ---- Main ----------------------------------------------------------------
@@ -315,7 +358,6 @@ function main() {
     ['popup/popup.html', 1],
     ['options/options.html', 1],
     ['offscreen/offscreen.html', 1],
-    ['captcha/captcha.html', 1],
   ];
   for (const [rel, depth] of HTML_PAGES) {
     injectPolyfillIntoHtml(path.join(DIST_DIR, rel), depth);
@@ -351,9 +393,13 @@ function main() {
   console.log(`  Signed:   ${path.relative(PROJECT_ROOT, crxPath)}`);
 }
 
-try {
-  main();
-} catch (err) {
-  console.error('[build-chrome] FAILED:', err.message);
-  process.exit(1);
+if (require.main === module) {
+  try {
+    main();
+  } catch (err) {
+    console.error('[build-chrome] FAILED:', err.message);
+    process.exit(1);
+  }
+} else {
+  module.exports = { pruneOldCrx, placeCrx };
 }

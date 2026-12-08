@@ -256,6 +256,82 @@ describe('when the answer comes', () => {
     expect(ports[0].disconnects).toBe(1);
   });
 
+  it.each(['GENERATION_FAIL', 'TIMEOUT', 'ANSWER_TOO_LONG', 'RATE_LIMITED'])(
+    'after %s it offers Retry, which runs the same action again', async (error) => {
+      await start();
+      runs[0].resolve({ ok: false, error });
+      await flush();
+      const retry = document.querySelector('.scribe-retry');
+      expect(retry.textContent).toBe('retry');
+      retry.click();
+      await flush();
+      expect(runs).toHaveLength(2);
+      expect(runs[1].msg).toMatchObject({ type: 'AI_RUN_ACTION', action: runs[0].msg.action, text: 'A draft.', prompt: runs[0].msg.prompt });
+    });
+
+  // A refusal or a setting: another try cannot change it. Each case first
+  // gets to Retry through a failure that offers it, so the case shows the
+  // button going away rather than a panel that never had one.
+  it.each(['HARMFUL', 'TOO_LONG', 'NO_ENTITLEMENT', 'PREMIUM_REQUIRED'])(
+    'after %s the retried run offers no Retry', async (error) => {
+      await start();
+      runs[0].resolve({ ok: false, error: 'GENERATION_FAIL' });
+      await flush();
+      document.querySelector('.scribe-retry').click();
+      await flush();
+      runs[1].resolve({ ok: false, error });
+      await flush();
+      expect(document.querySelector('.scribe-error')).not.toBe(null);
+      expect(document.querySelector('.scribe-retry')).toBe(null);
+    });
+
+  // positionPopup places the panel by its height: called before the footer
+  // shows, the footer could end below the popup's edge, out of reach.
+  it.each([
+    ['an error with Retry', { ok: false, error: 'GENERATION_FAIL' }],
+    ['an error without Retry', { ok: false, error: 'HARMFUL' }],
+    ['an answer', { ok: true, result: 'A better draft.' }],
+  ])('places the panel again once %s has grown it, footer shown', async (_, answer) => {
+    await start();
+    const seen = [];
+    const spy = vi.spyOn(PopupEditorToolbar, 'positionPopup').mockImplementation((el) => {
+      const foot = el.querySelector('.scribe-foot-actions');
+      seen.push({ panel: el.classList.contains('scribe-panel'), footShown: !!foot && !foot.classList.contains('hidden') });
+    });
+    try {
+      runs[0].resolve(answer);
+      await flush();
+    } finally {
+      spy.mockRestore();
+    }
+    const last = seen[seen.length - 1];
+    expect(last && last.panel).toBe(true);
+    if (answer.ok || answer.error === 'GENERATION_FAIL') expect(last.footShown).toBe(true);
+  });
+
+  it('Retry keeps the topic of a written mail', async () => {
+    await PopupScribe.update(trigger(), ctx());
+    trigger().click();
+    document.querySelectorAll('.scribe-menu-item')[0].click(); // Write
+    await flush();
+    const input = document.querySelector('.scribe-panel textarea, .scribe-panel input');
+    input.value = 'Thank the team for the release';
+    document.querySelector('.scribe-panel .scribe-btn-primary').click();
+    await flush();
+    runs[0].resolve({ ok: false, error: 'GENERATION_FAIL' });
+    await flush();
+    document.querySelector('.scribe-retry').click();
+    await flush();
+    expect(runs[1].msg.prompt).toBe('Thank the team for the release');
+  });
+
+  it('says an answer cut off for length was too long', async () => {
+    await start();
+    runs[0].resolve({ ok: false, error: 'ANSWER_TOO_LONG' });
+    await flush();
+    expect(document.querySelector('.scribe-error').textContent).toBe('scribeAnswerTooLong');
+  });
+
   it('closes the port on an error answer too, and the error stays readable', async () => {
     await start();
     runs[0].resolve({ ok: false, error: 'TOO_LONG' });

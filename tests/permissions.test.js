@@ -129,17 +129,23 @@ describe('the CSP override is armed for the CAPTCHA flow only', () => {
     expect(fn).toMatch(/opts && opts\.needsCspOverride/);
   });
 
-  it('exactly one call site asks for it', () => {
+  // Two call sites, both of which frame Proton's verification page: the
+  // sign-in request's CAPTCHA, and the new session's user lookup Proton wants
+  // verified (ownership by email or SMS, MC-083).
+  it('exactly two call sites ask for it', () => {
     const armed = BG.match(/_setPendingLogin\([^)]*needsCspOverride[^)]*\)/g) || [];
-    expect(armed).toHaveLength(1);
+    expect(armed).toHaveLength(2);
   });
 
-  it('and that call site is the human-verification branch', () => {
-    // The CALL, not the definition or the comment above it, both of which
+  it('and those call sites are the human-verification branches', () => {
+    // The CALLS, not the definition or the comment above it, both of which
     // also name the flag.
-    const at = BG.indexOf('_setPendingLogin({ username, password }, { needsCspOverride: true })');
-    expect(at).toBeGreaterThan(-1);
-    expect(BG.slice(at, at + 300)).toMatch(/Human verification required/);
+    const auth = BG.indexOf("_setPendingLogin({ username, password, stage: 'auth', challenge: hvToken }, { needsCspOverride: true })");
+    expect(auth).toBeGreaterThan(-1);
+    expect(BG.slice(auth, auth + 300)).toMatch(/Human verification required/);
+    const user = BG.indexOf("_setPendingLogin({ username: name, stage: 'user', challenge: result.humanVerificationToken }, { needsCspOverride: true })");
+    expect(user).toBeGreaterThan(-1);
+    expect(BG.slice(user, user + 400)).toMatch(/Human verification required for the user lookup/);
   });
 
   it('every other pending-login path leaves it off', () => {

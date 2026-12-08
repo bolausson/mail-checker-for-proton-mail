@@ -402,7 +402,16 @@ beforeAll(async () => {
 // Bootstrap
 // ---------------------------------------------------------------------------
 
-describe('bootstrap: GET drive/v2/shares/my-files (SDK shares/manager.ts getRootIDs)', () => {
+// The real openpgp runs here (S2K, key generation, block encryption): the
+// slowest tests on vitest's 5 s default (share URL, end to end) took 0.2 to
+// 0.36 s on an idle machine and stayed under 0.75 s with every CPU busy, so a
+// false timeout needs the machine about 9 times oversubscribed, which several
+// full suites running at once could still reach (no such failure on record).
+// Each suite gets 30 s; the fixture setup and the multi-block upload test
+// (about 1.2 s) keep their 60 s.
+const SUITE_TIMEOUT_MS = 30000;
+
+describe('bootstrap: GET drive/v2/shares/my-files (SDK shares/manager.ts getRootIDs)', { timeout: SUITE_TIMEOUT_MS }, () => {
   it('existing volume: my-files, then the address list, and nothing else', async () => {
     const t = loadDrive();
     const ctx = await t.drive.bootstrap(ACCOUNT_ID);
@@ -547,7 +556,7 @@ describe('bootstrap: GET drive/v2/shares/my-files (SDK shares/manager.ts getRoot
 // Folders
 // ---------------------------------------------------------------------------
 
-describe('folders: create, or reuse what the name conflict points at (SDK nodes/apiService.ts)', () => {
+describe('folders: create, or reuse what the name conflict points at (SDK nodes/apiService.ts)', { timeout: SUITE_TIMEOUT_MS }, () => {
   it('new folder: one POST drive/v2/volumes/{volumeID}/folders, signer as SignatureEmail', async () => {
     const t = loadDrive();
     await t.drive.bootstrap(ACCOUNT_ID);
@@ -669,7 +678,7 @@ describe('folders: create, or reuse what the name conflict points at (SDK nodes/
 // Upload
 // ---------------------------------------------------------------------------
 
-describe('upload: v2 draft, verification and commit; drive/blocks by VolumeID (SDK upload/apiService.ts)', () => {
+describe('upload: v2 draft, verification and commit; drive/blocks by VolumeID (SDK upload/apiService.ts)', { timeout: SUITE_TIMEOUT_MS }, () => {
   it('multi-block file: exact routes and payload keys, blocks paired by Index, manifest over local hashes', async () => {
     const t = loadDrive();
     const { folder, from } = await readyFolder(t);
@@ -856,7 +865,7 @@ const URL_KEYS = [
   'SRPModulusID', 'SRPVerifier', 'SharePassphraseKeyPacket', 'SharePasswordSalt', 'UrlPasswordSalt',
 ];
 
-describe('share URL: per-file share, POST urls with ExpirationTime, cleanup with Force=1', () => {
+describe('share URL: per-file share, POST urls with ExpirationTime, cleanup with Force=1', { timeout: SUITE_TIMEOUT_MS }, () => {
   async function uploadedFile(t) {
     const { folder } = await readyFolder(t);
     const uploaded = await uploadSmall(t, folder);
@@ -1084,7 +1093,7 @@ describe('share URL: per-file share, POST urls with ExpirationTime, cleanup with
 // Custom password cap
 // ---------------------------------------------------------------------------
 
-describe('custom link password: at most 50 characters (MAX_SHARED_URL_PASSWORD_LENGTH)', () => {
+describe('custom link password: at most 50 characters (MAX_SHARED_URL_PASSWORD_LENGTH)', { timeout: SUITE_TIMEOUT_MS }, () => {
   it('createShareUrl refuses 51 characters before creating anything', async () => {
     const t = loadDrive();
     const { folder } = await readyFolder(t);
@@ -1119,7 +1128,7 @@ describe('custom link password: at most 50 characters (MAX_SHARED_URL_PASSWORD_L
 // The whole flow, as one route map
 // ---------------------------------------------------------------------------
 
-describe('one file, end to end', () => {
+describe('one file, end to end', { timeout: SUITE_TIMEOUT_MS }, () => {
   it('uses exactly these routes, in this order, and none of the deprecated ones', async () => {
     const t = loadDrive();
     const { folder } = await readyFolder(t);

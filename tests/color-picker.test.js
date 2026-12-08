@@ -581,7 +581,7 @@ describe('reset takes the colour off instead of painting it black or white', () 
     expect($('#l2').innerHTML).toBe('alpha <div id="p1">beta gamma</div>');
   });
 
-  it('text elsewhere keeps its colour, the colour the old marker used included', () => {
+  it('text elsewhere keeps its colour, a near-black one such as #010203 included', () => {
     const ctx = load({ withToolbar: true });
     const { w, $ } = ctx;
     $('#l1').innerHTML = '<font color="#010203">dark words</font>';

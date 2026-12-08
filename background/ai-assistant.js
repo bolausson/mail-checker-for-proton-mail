@@ -67,6 +67,7 @@ const ProtonAIAssistant = (() => {
   const CODE_USAGE_SPENT = 2028;
   const CAPABILITY_TTL_MS = 10 * 60 * 1000; // how long a definite capability answer is trusted
   const SEND_RECHECK_MS = 60 * 1000;        // before a draft is sent, older answers are read again
+  const RECHECK_LIMIT_MS = 30 * 1000;       // how long a run waits for that recheck: Proton's own per-request default
   const MAX_PROMPT_CHARS = 10000;           // Proton's own client refuses prompts this long
   const MAX_RECIPIENT_CHARS = 100;
   const MAX_LINE_CHARS = 256 * 1024;        // one line of the answer stream
@@ -395,10 +396,38 @@ const ProtonAIAssistant = (() => {
    */
   async function getCapability(accountId, options) {
     try {
-      return await _capabilityFor(accountId, !!(options && options.force === true), Infinity);
+      if (options && options.force === true) return await _forcedCapability(accountId);
+      return await _capabilityFor(accountId, false, Infinity);
     } catch (err) {
       _log('capability: unexpected failure', err && err.name);
       return _capability('server', 'error');
+    }
+  }
+
+  /**
+   * A forced check (a click on a locked trigger), waited for at most
+   * recheckMs like a run's recheck (_recheckBeforeRun): a probe that neither
+   * answers nor fails used to keep the trigger busy, and every later click
+   * ignored, until the popup closed. At the limit that probe is let go, the
+   * account's generation moves on so its late answer is not cached, and the
+   * caller hears 'error', which the popup takes quietly.
+   */
+  async function _forcedCapability(accountId) {
+    const waiting = _capabilityFor(accountId, true, Infinity);
+    const probe = _capPending.get(accountId);
+    let timer = null;
+    const stop = new Promise((resolve) => { timer = setTimeout(() => resolve('stalled'), _timeLimits.recheckMs); });
+    try {
+      const out = await Promise.race([waiting, stop]);
+      if (out !== 'stalled') return out;
+      if (probe && _capPending.get(accountId) === probe) {
+        _capPending.delete(accountId);
+        _bumpGeneration(accountId);
+      }
+      _log('capability: forced recheck stalled after', _timeLimits.recheckMs, 'ms');
+      return _capability('server', 'error');
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -820,7 +849,9 @@ const ProtonAIAssistant = (() => {
     if (!choice || typeof choice !== 'object') return null;
     const finish = _finishWord(choice.finish_reason);
     if (finish === 'content_filter') return { fail: 'HARMFUL', finish };
-    if (finish === 'length') return { fail: 'GENERATION_FAIL', finish };
+    // Cut off at the model's length limit: an answer that ends mid-sentence
+    // is never handed back, and the user is told why (owner, 2026-12-05).
+    if (finish === 'length') return { fail: 'ANSWER_TOO_LONG', finish };
     const delta = choice.delta && typeof choice.delta === 'object' ? choice.delta : null;
     // Reasoning text sits in fields of its own and is never read.
     const isAnswer = !!delta && typeof delta.content === 'string'
@@ -924,9 +955,10 @@ const ProtonAIAssistant = (() => {
    * sequence number, so encrypted pieces that were dropped, repeated or
    * reordered on the way still open.
    *
-   * A line over MAX_LINE_CHARS or an answer over MAX_ANSWER_CHARS fails with
-   * GENERATION_FAIL. Encrypted pieces share one streaming UTF-8 decoder, so a
-   * character split across two pieces still comes out whole.
+   * A line over MAX_LINE_CHARS fails with GENERATION_FAIL, an answer over
+   * MAX_ANSWER_CHARS with ANSWER_TOO_LONG. Encrypted pieces share one
+   * streaming UTF-8 decoder, so a character split across two pieces still
+   * comes out whole.
    */
   function _createStreamAssembler(context, hooks) {
     const strict = !!context;
@@ -964,7 +996,7 @@ const ProtonAIAssistant = (() => {
 
     function append(piece) {
       text += piece;
-      if (text.length > MAX_ANSWER_CHARS) fail('GENERATION_FAIL');
+      if (text.length > MAX_ANSWER_CHARS) fail('ANSWER_TOO_LONG');
     }
 
     function flushDecoder() {
@@ -1570,6 +1602,7 @@ const ProtonAIAssistant = (() => {
     deadlineMs: STREAM_DEADLINE_MS,
     doneGraceMs: DONE_GRACE_MS,
     retrySecondMs: 1000, // how long one second of the wait before a retry lasts
+    recheckMs: RECHECK_LIMIT_MS,
   });
   let _timeLimits = DEFAULT_LIMITS;
 
@@ -1581,6 +1614,7 @@ const ProtonAIAssistant = (() => {
       deadlineMs: pick('deadlineMs'),
       doneGraceMs: pick('doneGraceMs'),
       retrySecondMs: pick('retrySecondMs'),
+      recheckMs: pick('recheckMs'),
     };
   }
 
@@ -1701,15 +1735,20 @@ const ProtonAIAssistant = (() => {
    * user as RATE_LIMITED at once. A 429 without a usable Retry-After is
    * retried after DEFAULT_RETRY_WAIT_SEC. That covers a missing header and
    * "Retry-After: 0" alike, which look the same here because the transport
-   * keeps only a positive value. A 429 from this endpoint can also mean the
-   * account's usage allowance is spent (Proton's Lumo app reads it that
-   * way); then the retry most likely meets another 429, and the user hears
-   * RATE_LIMITED about a second later than without it.
+   * keeps only a positive value. A 429 that carries Proton's code 2028 (the
+   * account's usage allowance is spent) is never retried: Proton's Lumo app
+   * marks that code not retryable (applications/lumo errorAnalyzer), and the
+   * owner confirmed it shows as rate limited with no automatic retry
+   * (MC-020). A 429 without that code may still be the same thing; then the
+   * retry most likely meets another 429, and the user hears RATE_LIMITED
+   * about a second later than without it.
    */
   function _autoRetryWait(outcome) {
     if (!outcome.transportFailed || outcome.stopReason) return 0;
     if (outcome.streamed.events || outcome.streamed.failure) return 0;
     if (_numberField(outcome.transportError, 'status') !== 429) return 0;
+    const error = outcome.transportError;
+    if ((_numberField(error, 'code') ?? _numberField(_errorBodyOf(error), 'Code')) === CODE_USAGE_SPENT) return 0;
     const asked = _retryAfterOf(outcome.transportError);
     if (!asked) return DEFAULT_RETRY_WAIT_SEC;
     return asked <= MAX_AUTO_RETRY_AFTER_SEC ? asked : 0;
@@ -1805,6 +1844,42 @@ const ProtonAIAssistant = (() => {
     return { streamed, stopReason, transportFailed, transportError };
   }
 
+  /**
+   * The capability before a run: read again when older than SEND_RECHECK_MS,
+   * but waited for at most recheckMs and never past the run's abort. A probe
+   * that neither answers nor fails (a dropped connection, a captive portal)
+   * used to keep the panel on "Writing" until the browser gave up on the
+   * request, and every retry joined the same stuck probe. At the limit that
+   * probe is let go, so the next run asks again, and the account's generation
+   * moves on, so its late answer is not cached over a newer one. Resolves to
+   * the capability, or 'stalled' or 'aborted'.
+   */
+  async function _recheckBeforeRun(accountId, signal) {
+    const waiting = _capabilityFor(accountId, false, SEND_RECHECK_MS);
+    const probe = _capPending.get(accountId);
+    const listens = !!signal && typeof signal.addEventListener === 'function';
+    let timer = null;
+    let onAbort = null;
+    const stop = new Promise((resolve) => {
+      timer = setTimeout(() => resolve('stalled'), _timeLimits.recheckMs);
+      if (listens) {
+        onAbort = () => resolve('aborted');
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+    try {
+      const out = await Promise.race([waiting, stop]);
+      if (out === 'stalled' && probe && _capPending.get(accountId) === probe) {
+        _capPending.delete(accountId);
+        _bumpGeneration(accountId);
+      }
+      return out;
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   async function _runAction(input) {
     const tag = _actionTag(input.action);
     if (!input.accountId) return _failure('GENERATION_FAIL');
@@ -1814,7 +1889,14 @@ const ProtonAIAssistant = (() => {
     // an answer older than SEND_RECHECK_MS is read again, so switching the
     // assistant off (or to "Run on device") in Proton's settings applies to
     // the very next request.
-    const capability = await _capabilityFor(input.accountId, false, SEND_RECHECK_MS);
+    const capability = await _recheckBeforeRun(input.accountId, input.signal);
+    if (capability === 'aborted') return _failure('ABORTED');
+    if (capability === 'stalled') {
+      // Its own line: the probe never reaches its 'capability' line, and a
+      // bare GENERATION_FAIL reads like an invalid request.
+      _log('action', tag, 'capability recheck stalled after', _timeLimits.recheckMs, 'ms');
+      return _failure('GENERATION_FAIL');
+    }
     if (!capability.available) {
       return _failure(REASON_TO_ERROR.get(capability.reason) || 'GENERATION_FAIL');
     }

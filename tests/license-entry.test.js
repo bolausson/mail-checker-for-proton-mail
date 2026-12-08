@@ -710,6 +710,29 @@ function upperCaseOnAnyLocale() {
   transaction(T.toUpperCase(), false);
 }
 
+function theHighestFirstCharacter() {
+  // 7 is the highest first character an ID takes (a ULID's time part) and 8
+  // starts none: in every place a whole ID is read, and in every place a run
+  // like "sub_8" must not count as another ID begun. The proxy and the Sync
+  // app read the same range. Made-up IDs.
+  const V7 = 'sub_7' + V.slice(5);
+  const T7 = 'txn_7' + T.slice(5);
+  const V8 = 'sub_8' + V.slice(5);
+  const T8 = 'txn_8' + T.slice(5);
+  const split = id => id.slice(0, 15) + '\n' + id.slice(15);
+  valid(V7, false, V7);
+  valid(T7, false, T7);
+  kind(V7 + T, 'several_ids');
+  kind(T + ' ' + split(T7), 'several_ids');
+  kind(T7 + V, 'several_ids');
+  transaction(V8 + T, true);
+  transaction(T + ' ' + split(T8), true);
+  kind(T8 + V, 'mistyped_txn_id');
+  valid('sub_8 ' + V, true);
+  transaction(T + ' txn_8', true);
+  transaction(T + ' sub_8', true);
+}
+
 // ---------------------------------------------------------------- what Mail Checker customers paste
 
 // Made-up page text: the checkout's success page and Paddle's emails can show
@@ -861,6 +884,7 @@ const GROUPS = {
   'blank text is empty': blankText,
   'anything else is not an ID': anythingElse,
   'an upper-case ID reads the same on any locale': upperCaseOnAnyLocale,
+  '7 is the highest first character of an ID, and 8 starts none': theHighestFirstCharacter,
 };
 
 const MAIL_CHECKER_GROUPS = {

@@ -18,9 +18,14 @@
  * Also: a refusal no new attempt can change (Proton's session limit, Code
  * 10406, or our Pro check) ends the sign-in. The background answers with our
  * own text in the user's language (errorText; the CAPTCHA and security-key
- * pages have no translations), never Proton's text, and drops the pending
- * sign-in with its header rules; the CAPTCHA page then shows that text and
- * does not offer the puzzle again.
+ * pages have no translations), never Proton's text for the session limit, and
+ * drops the pending sign-in with its header rules; the CAPTCHA page then shows
+ * that text and does not offer the puzzle again.
+ *
+ * And a CAPTCHA gets one attempt, as in Proton's own client (WebClients
+ * HumanVerificationModal.tsx): a retry after a solved CAPTCHA that fails for
+ * any other reason ends the sign-in the same way, its text our "Login failed"
+ * followed by the reason as Proton or the browser gave it.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -257,10 +262,12 @@ describe('the CAPTCHA tab keeps the background awake', () => {
     expect(pings()).toBe(1);
   });
 
-  it('stops after 10 minutes at the latest', async () => {
+  it('stops after 15 minutes at the latest, when the background ends the sign-in anyway', async () => {
     runScript();
-    await vi.advanceTimersByTimeAsync(15 * 60 * 1000);
-    expect(pings()).toBe(31); // at once, then every 20 s through minute 10
+    await vi.advanceTimersByTimeAsync(20 * 60 * 1000);
+    expect(pings()).toBe(46); // at once, then every 20 s through minute 15
+    expect(INJECT).toContain('const KEEPALIVE_MAX_MS = 15 * 60 * 1000;');
+    expect(BACKGROUND).toContain('const CAPTCHA_EXPIRE_MIN = 15;');
   });
 
   it('stops once the puzzle is solved', async () => {
@@ -273,6 +280,7 @@ describe('the CAPTCHA tab keeps the background awake', () => {
     expect(pings()).toBe(2);
     window.dispatchEvent(new MessageEvent('message', {
       origin: 'https://verify.proton.me',
+      source: document.getElementById('captcha-iframe').contentWindow,
       data: JSON.stringify({ type: 'HUMAN_VERIFICATION_SUCCESS', payload: { token: 'solved', type: 'captcha' } }),
     }));
     await vi.advanceTimersByTimeAsync(0);
@@ -281,27 +289,7 @@ describe('the CAPTCHA tab keeps the background awake', () => {
     expect(pings()).toBe(2);
   });
 
-  it('starts again when a solved attempt fails and the puzzle is offered again', async () => {
-    runScript();
-    const solvedReply = { error: 'Incorrect login credentials' };
-    const original = globalThis.browser.runtime.sendMessage;
-    globalThis.browser.runtime.sendMessage = async (msg) => {
-      if (msg.type === 'CAPTCHA_SOLVED') { sent.push(msg.type); return solvedReply; }
-      return original(msg);
-    };
-    document.documentElement.appendChild(document.createElement('body'));
-    await vi.advanceTimersByTimeAsync(0);
-    window.dispatchEvent(new MessageEvent('message', {
-      origin: 'https://verify.proton.me',
-      data: JSON.stringify({ type: 'HUMAN_VERIFICATION_SUCCESS', payload: { token: 'solved', type: 'captcha' } }),
-    }));
-    await vi.advanceTimersByTimeAsync(0);
-    const afterFailure = pings();
-    await vi.advanceTimersByTimeAsync(40000);
-    expect(pings()).toBe(afterFailure + 2);
-  });
-
-  it('shows our text for a refusal no attempt can change, and offers the puzzle no more', async () => {
+  it('shows the background\'s text when it ended the sign-in, and offers the puzzle no more', async () => {
     runScript();
     const original = globalThis.browser.runtime.sendMessage;
     globalThis.browser.runtime.sendMessage = async (msg) => {
@@ -315,6 +303,7 @@ describe('the CAPTCHA tab keeps the background awake', () => {
     await vi.advanceTimersByTimeAsync(0);
     window.dispatchEvent(new MessageEvent('message', {
       origin: 'https://verify.proton.me',
+      source: document.getElementById('captcha-iframe').contentWindow,
       data: JSON.stringify({ type: 'HUMAN_VERIFICATION_SUCCESS', payload: { token: 'solved', type: 'captcha' } }),
     }));
     await vi.advanceTimersByTimeAsync(0);
@@ -325,22 +314,26 @@ describe('the CAPTCHA tab keeps the background awake', () => {
     expect(pings()).toBe(afterFailure);
   });
 
-  it('keeps the English prefix for any other failure', async () => {
+  it('never offers the puzzle twice: an error without the background\'s text gets the English prefix and ends there too', async () => {
     runScript();
     const original = globalThis.browser.runtime.sendMessage;
     globalThis.browser.runtime.sendMessage = async (msg) => {
-      if (msg.type === 'CAPTCHA_SOLVED') { sent.push(msg.type); return { error: 'Incorrect login credentials' }; }
+      if (msg.type === 'CAPTCHA_SOLVED') { sent.push(msg.type); return { error: 'Something went wrong' }; }
       return original(msg);
     };
     document.documentElement.appendChild(document.createElement('body'));
     await vi.advanceTimersByTimeAsync(0);
     window.dispatchEvent(new MessageEvent('message', {
       origin: 'https://verify.proton.me',
+      source: document.getElementById('captcha-iframe').contentWindow,
       data: JSON.stringify({ type: 'HUMAN_VERIFICATION_SUCCESS', payload: { token: 'solved', type: 'captcha' } }),
     }));
     await vi.advanceTimersByTimeAsync(0);
-    expect(document.getElementById('status').textContent).toBe('Login failed: Incorrect login credentials');
-    expect(document.getElementById('captcha-iframe').style.pointerEvents).toBe('auto');
+    expect(document.getElementById('status').textContent).toBe('Login failed: Something went wrong');
+    expect(document.getElementById('captcha-iframe').style.pointerEvents).toBe('none');
+    const afterFailure = pings();
+    await vi.advanceTimersByTimeAsync(40000);
+    expect(pings()).toBe(afterFailure);
   });
 
   it('does nothing on an ordinary Proton page', async () => {
@@ -352,7 +345,7 @@ describe('the CAPTCHA tab keeps the background awake', () => {
   });
 });
 
-describe('a refusal no new attempt can change, in the background', () => {
+describe('a sign-in that cannot go on, in the background', () => {
   // A made-up sample with a fake token: never a real body.
   const FAKE_TOKEN = 'zzTESTtoken0000aaaa1111bbbb2222cccc';
   const SAMPLE = 'Too many devices. <a href="https://account.example.org/out#selector=' + FAKE_TOKEN + '">Sign out</a>';
@@ -361,7 +354,7 @@ describe('a refusal no new attempt can change, in the background', () => {
   function makeReply({ language = 'de', settingsFail = false } = {}) {
     let current = 'en';
     const i18n = { getLanguage: () => current, setLanguage: (l) => { current = l; }, t: (key) => current + ':' + key };
-    const body = ['_userText', '_isSessionLimit', '_signInErrorReply'].map((n) => lift(BACKGROUND, n)).join('\n') +
+    const body = ['_userText', '_userTexts', '_isSessionLimit', '_signInErrorReply'].map((n) => lift(BACKGROUND, n)).join('\n') +
       '\nreturn _signInErrorReply;';
     const reply = new Function('ProtonI18n', 'getSettings', body)(i18n,
       async () => { if (settingsFail) throw new Error('storage gone'); return { language }; });
@@ -397,49 +390,144 @@ describe('a refusal no new attempt can change, in the background', () => {
 
   function makeTryLogin(loginError) {
     const log = [];
+    const diag = [];
     const body = "let _pendingLogin = null; let _pendingCaptcha = false;\n" +
       "const CAPTCHA_EXPIRE_ALARM = 'proton-captcha-expire'; const CAPTCHA_EXPIRE_MIN = 15;\n" +
-      ['_setPendingLogin', '_userText', '_isSessionLimit', '_signInErrorReply', '_tryLogin'].map((n) => lift(BACKGROUND, n)).join('\n') +
+      ['_setPendingLogin', '_userText', '_userTexts', '_isSessionLimit', '_captchaRetryErrorText', '_signInErrorReply', '_recordSignInFailure', '_tryLogin'].map((n) => lift(BACKGROUND, n)).join('\n') +
       '\nreturn { set: _setPendingLogin, tryLogin: _tryLogin, get: () => ({ login: _pendingLogin, captcha: _pendingCaptcha }) };';
     const api = new Function('ProtonCSPShim', 'browser', 'ProtonAccounts', 'ProtonI18n', 'getSettings',
-      '_signInErrorForLog', 'debugLog', '_finishLoginFlow', 'console', body)(
+      '_signInErrorForLog', 'debugLog', '_finishLoginFlow', 'console', 'ProtonDiag', body)(
       { enableLoginCSPOverride: () => log.push('rules on'), disableLoginCSPOverride: () => log.push('rules off') },
       { alarms: { create: () => {}, clear: async (n) => log.push('clear ' + n) } },
       { login: async () => { throw loginError; } },
       { getLanguage: () => 'en', setLanguage: () => {}, t: (k) => 'text:' + k },
       async () => ({ language: 'en' }),
-      () => 'logged', () => {}, async () => {}, { error: () => {} });
-    return { api, log };
+      () => 'logged', () => {}, async () => {}, { error: () => {} }, { record: (kind, fields) => diag.push([kind, fields]) });
+    return { api, log, diag };
   }
 
+  it('each failed sign-in step goes into the diagnostic log as its step, code and status, never Proton\'s text', async () => {
+    const first = makeTryLogin(Object.assign(new Error(SAMPLE), { code: 8002, status: 422 }));
+    await first.api.tryLogin('u', 'p');
+    expect(first.diag).toEqual([['signin.fail', { step: 'password', code: 8002, status: 422 }]]);
+    expect(JSON.stringify(first.diag)).not.toContain(FAKE_TOKEN);
+    const retry = makeTryLogin(new TypeError('Failed to fetch'));
+    retry.api.set({ username: 'u', password: 'p' }, { needsCspOverride: true });
+    await retry.api.tryLogin('u', 'p', 'solved');
+    expect(retry.diag).toEqual([['signin.fail', { step: 'captcha', code: null, status: null }]]);
+  });
+
+  it('the 2FA, security-key and mailbox-password steps are logged too; a Cancel that won is not', () => {
+    for (const [kase, step] of [['SUBMIT_2FA', 'totp'], ['FIDO2_COMPLETE', 'security_key'], ['SUBMIT_MAILBOX_PASSWORD', 'mailbox_password']]) {
+      const start = BACKGROUND.indexOf("case '" + kase + "':");
+      const block = BACKGROUND.slice(start, BACKGROUND.indexOf("case '", start + 1));
+      expect(block, kase).toContain("_recordSignInFailure('" + step + "', err);");
+    }
+    const diag = [];
+    const record = new Function('ProtonDiag', lift(BACKGROUND, '_recordSignInFailure') + '\nreturn _recordSignInFailure;')(
+      { record: (kind, fields) => diag.push([kind, fields]) });
+    record('totp', new Error('SIGN_IN_CANCELLED'));
+    expect(diag).toEqual([]);
+  });
+
   it.each([
-    ["Proton's session limit", new Error('SESSION_LIMIT_REACHED')],
-    ['a 10406 no step mapped', Object.assign(new Error(SAMPLE), { code: 10406 })],
-    ['our Pro check', new Error('PREMIUM_REQUIRED')],
-  ])('drops the pending CAPTCHA sign-in and its header rules on %s', async (_, err) => {
+    ["Proton's session limit", new Error('SESSION_LIMIT_REACHED'), 'text:sessionLimitReached'],
+    ['a 10406 no step mapped', Object.assign(new Error(SAMPLE), { code: 10406 }), 'text:sessionLimitReached'],
+    ['our Pro check', new Error('PREMIUM_REQUIRED'), 'text:premiumRequired'],
+  ])('drops the pending CAPTCHA sign-in and its header rules on %s, with its own text', async (_, err, text) => {
     const { api, log } = makeTryLogin(err);
     api.set({ username: 'u', password: 'p' }, { needsCspOverride: true });
     log.length = 0;
     const out = await api.tryLogin('u', 'p', 'solved');
-    expect(typeof out.errorText).toBe('string');
+    expect(out.errorText).toBe(text);
     expect(log).toEqual(['rules off', 'clear proton-captcha-expire']);
     expect(api.get()).toEqual({ login: null, captcha: false });
   });
 
-  it('keeps the pending sign-in on any other failure, so the puzzle can be solved again', async () => {
-    const { api, log } = makeTryLogin(new Error('Incorrect login credentials'));
+  // A CAPTCHA gets one attempt, as in Proton's own client: whatever the
+  // retry after a solved CAPTCHA fails with, the sign-in ends at once.
+  it.each([
+    ['wrong credentials (8002)', Object.assign(new Error('Incorrect login credentials. Please try again.'), { code: 8002 })],
+    ['a deleted account (10002)', Object.assign(new Error('This account has been deleted'), { code: 10002 })],
+    ['a disabled account (10003)', Object.assign(new Error('This account has been disabled'), { code: 10003 })],
+    ['a rejected CAPTCHA (12087)', Object.assign(new Error('Verification failed'), { code: 12087 })],
+    ['an account without keys (NO_USER_KEYS)', Object.assign(new Error('No user keys found'), { code: 'NO_USER_KEYS' })],
+    ['a network failure', new TypeError('Failed to fetch')],
+  ])('a retry after a solved CAPTCHA that fails with %s drops the sign-in and its header rules at once, with the reason for the page', async (_, err) => {
+    const { api, log } = makeTryLogin(err);
     api.set({ username: 'u', password: 'p' }, { needsCspOverride: true });
     log.length = 0;
-    expect(await api.tryLogin('u', 'p', 'solved')).toStrictEqual({ error: 'Incorrect login credentials' });
+    const out = await api.tryLogin('u', 'p', 'solved');
+    expect(out).toStrictEqual({ error: err.message, errorText: 'text:loginFailed: ' + err.message });
+    expect(log).toEqual(['rules off', 'clear proton-captcha-expire']);
+    expect(api.get()).toEqual({ login: null, captcha: false });
+  });
+
+  it('gives keys this version cannot read our own sentence, in the user\'s language', async () => {
+    const err = Object.assign(new Error('Account uses post-quantum keys this version cannot read'), { code: 'PQC_UNSUPPORTED' });
+    const { api, log } = makeTryLogin(err);
+    api.set({ username: 'u', password: 'p' }, { needsCspOverride: true });
+    log.length = 0;
+    expect(await api.tryLogin('u', 'p', 'solved')).toStrictEqual({ error: err.message, errorText: 'text:pqcUnsupported' });
+    expect(log).toEqual(['rules off', 'clear proton-captcha-expire']);
+    expect(api.get()).toEqual({ login: null, captcha: false });
+  });
+
+  const HV = (token) => Object.assign(new Error('Human verification required'),
+    { code: 9001, details: { HumanVerificationToken: token, HumanVerificationMethods: ['captcha'] } });
+
+  it('ends the sign-in when Proton asks for verification again after a solved CAPTCHA (the page has no second puzzle)', async () => {
+    const { api, log } = makeTryLogin(HV('hv-second'));
+    api.set({ username: 'u', password: 'p' }, { needsCspOverride: true });
+    log.length = 0;
+    const out = await api.tryLogin('u', 'p', 'solved');
+    expect(out).toStrictEqual({ error: 'Human verification required', errorText: 'text:loginFailed: Human verification required' });
+    expect(log).toEqual(['rules off', 'clear proton-captcha-expire']);
+    expect(api.get()).toEqual({ login: null, captcha: false });
+  });
+
+  it('a puzzle solved after the sign-in expired gets our text, so the page ends there', async () => {
+    const body = ['_userText', '_userTexts', '_noPendingCaptchaReply'].map((n) => lift(BACKGROUND, n)).join('\n')
+      + '\nreturn _noPendingCaptchaReply;';
+    const reply = new Function('ProtonI18n', 'getSettings', body)(
+      { getLanguage: () => 'en', setLanguage: () => {}, t: (k) => 'text:' + k }, async () => ({ language: 'de' }));
+    expect(await reply()).toStrictEqual({
+      error: 'No pending login. Please try signing in again.',
+      errorText: 'text:loginFailed: text:sessionExpiredSignIn',
+    });
+    const start = BACKGROUND.indexOf("case 'CAPTCHA_SOLVED':");
+    const block = BACKGROUND.slice(start, BACKGROUND.indexOf("case '", start + 1));
+    expect(block).toMatch(/return true;\s*\}\s*_noPendingCaptchaReply\(\)\.then\(sendResponse\);\s*return true;/);
+  });
+
+  it('a first attempt that needs verification still arms the CAPTCHA sign-in', async () => {
+    const { api, log } = makeTryLogin(HV('hv-first'));
+    const out = await api.tryLogin('u', 'p');
+    expect(out).toStrictEqual({ needsCaptcha: true, humanVerificationToken: 'hv-first', verificationMethods: ['captcha'] });
+    expect(log).toEqual(['rules on']);
+    expect(api.get()).toEqual({ login: { username: 'u', password: 'p', stage: 'auth', challenge: 'hv-first' }, captcha: true });
+  });
+
+  it('takes markup out of Proton\'s text before the page shows it', async () => {
+    const { api } = makeTryLogin(Object.assign(new Error('Wrong <b>password</b>, <a href="https://x.example/">help</a>'), { code: 8002 }));
+    api.set({ username: 'u', password: 'p' }, { needsCspOverride: true });
+    expect((await api.tryLogin('u', 'p', 'solved')).errorText).toBe('text:loginFailed: Wrong password, help');
+  });
+
+  it('leaves a first attempt (no CAPTCHA) as it was, even for such a refusal, and another sign-in waiting stays', async () => {
+    const { api, log } = makeTryLogin(Object.assign(new Error('Incorrect login credentials'), { code: 8002 }));
+    api.set({ username: 'other', password: 'x' }); // a 2FA step waiting
+    log.length = 0;
+    expect(await api.tryLogin('u', 'p')).toStrictEqual({ error: 'Incorrect login credentials' });
     expect(log).toEqual([]);
-    expect(api.get().captcha).toBe(true);
+    expect(api.get()).toEqual({ login: { username: 'other', password: 'x' }, captcha: false });
   });
 
   function makeFido2Reply() {
     const log = [];
     const body = "let _pendingLogin = null; let _pendingCaptcha = false;\n" +
       "const CAPTCHA_EXPIRE_ALARM = 'proton-captcha-expire'; const CAPTCHA_EXPIRE_MIN = 15;\n" +
-      ['_setPendingLogin', '_userText', '_isSessionLimit', '_signInErrorReply', '_fido2ErrorReply'].map((n) => lift(BACKGROUND, n)).join('\n') +
+      ['_setPendingLogin', '_userText', '_userTexts', '_isSessionLimit', '_signInErrorReply', '_fido2ErrorReply'].map((n) => lift(BACKGROUND, n)).join('\n') +
       '\nreturn { set: _setPendingLogin, reply: _fido2ErrorReply, get: () => _pendingLogin };';
     const api = new Function('ProtonCSPShim', 'browser', 'ProtonAccounts', 'ProtonI18n', 'getSettings', body)(
       { enableLoginCSPOverride: () => {}, disableLoginCSPOverride: () => {} },
@@ -468,6 +556,11 @@ describe('a refusal no new attempt can change, in the background', () => {
     expect(api.get()).toBeNull();
   });
 
+  it('a security-key check the popup cancelled meanwhile says so and offers Close only', async () => {
+    const { api } = makeFido2Reply();
+    expect(await api.reply(new Error('SIGN_IN_CANCELLED'))).toStrictEqual({ error: 'SIGN_IN_CANCELLED', errorText: 'text:fido2Cancelled' });
+  });
+
   it('a security-key sign-in that failed otherwise keeps the pending sign-in for Try again', async () => {
     const { api, log } = makeFido2Reply();
     api.set({ username: 'u', password: 'p' });
@@ -485,8 +578,10 @@ describe('a refusal no new attempt can change, in the background', () => {
     expect(block).not.toContain('_signInErrorReply');
   });
 
+  // Password and CAPTCHA, the verified user lookup (_resumeVerifiedLogin),
+  // the security key (through _fido2ErrorReply), 2FA and mailbox password.
   it('every sign-in step replies through _signInErrorReply', () => {
-    expect(BACKGROUND.match(/(?:return |await )_signInErrorReply\(err\)/g)).toHaveLength(4);
+    expect(BACKGROUND.match(/(?:return |await )_signInErrorReply\(err\)/g)).toHaveLength(5);
     expect(BACKGROUND).not.toMatch(/failed:', _signInErrorForLog\(err\)\);\s*sendResponse\(\{ error: err\.message \}\)/);
   });
 });

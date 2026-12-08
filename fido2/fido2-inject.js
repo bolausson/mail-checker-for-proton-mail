@@ -279,7 +279,17 @@
     // 6. Success, but two-password accounts still need a mailbox password
     show('spinner', false);
     document.getElementById('icon').textContent = '\u2705';
-    if (result && result.needsMailboxPassword) {
+    if (result && result.needsVerification) {
+      // Proton wants the new session verified (a code by email or SMS): the
+      // background has opened the verification tab, which finishes the
+      // sign-in and reopens the popup. This tab steps aside for it. The text
+      // comes from the background in the user's language (English without).
+      setStatus((typeof result.text === 'string' && result.text) ||
+        'Security key verified. Continue in the new tab to finish signing in.', 'success');
+      setTimeout(() => {
+        try { browser.runtime.sendMessage({ type: 'CLOSE_THIS_TAB', reopenPopup: false }); } catch (_) {}
+      }, 2500);
+    } else if (result && result.needsMailboxPassword) {
       setStatus('Security key verified. Open the extension popup to enter your mailbox password.', 'success');
       setTimeout(closeThisTab, 2500);
     } else {

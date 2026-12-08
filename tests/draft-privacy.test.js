@@ -92,17 +92,17 @@ describe('license sync respects the settings-sync toggle', () => {
   });
 
   it('adopts a synced license on a fresh install and persists it locally', async () => {
-    const { ProtonPremium, local } = loadPremium({ syncData: { _premiumKey: 'sub_01hxyzrecovered' } });
+    const { ProtonPremium, local } = loadPremium({ syncData: { _premiumKey: 'sub_01hxrrrrrrrrrrrrrrrrrrrrrr' } });
     await ProtonPremium.init();
     expect(ProtonPremium.getStatus().licenseKeyMasked).toContain('sub_01hx');
     // Adopted state is persisted: no dependence on sync reads afterwards
-    expect(local.data._premiumKey).toBe('sub_01hxyzrecovered');
+    expect(local.data._premiumKey).toBe('sub_01hxrrrrrrrrrrrrrrrrrrrrrr');
   });
 
   it('adopts a synced license even when a trial was used on this device', async () => {
     const { ProtonPremium } = loadPremium({
       localData: { _trialEnd: 123456 }, // long-expired trial
-      syncData: { _premiumKey: 'sub_01hxadopted' },
+      syncData: { _premiumKey: 'sub_01hxaaaaaaaaaaaaaaaaaaaaaa' },
     });
     await ProtonPremium.init();
     expect(ProtonPremium.getStatus().licenseKeyMasked).toContain('sub_01hx');
@@ -110,18 +110,18 @@ describe('license sync respects the settings-sync toggle', () => {
 
   it('prefers local state over a stale synced copy', async () => {
     const { ProtonPremium } = loadPremium({
-      localData: { _premiumKey: 'sub_01hlocalcurrent' },
-      syncData: { _premiumKey: 'sub_01hstalesynced' },
+      localData: { _premiumKey: 'sub_01hkcccccccccccccccccccccc' },
+      syncData: { _premiumKey: 'sub_01hsssssssssssssssssssssss' },
     });
     await ProtonPremium.init();
-    expect(ProtonPremium.getStatus().licenseKeyMasked).toContain('sub_01hl');
-    expect(ProtonPremium.getStatus().licenseKeyMasked).not.toContain('stal');
+    expect(ProtonPremium.getStatus().licenseKeyMasked).toContain('sub_01hk');
+    expect(ProtonPremium.getStatus().licenseKeyMasked).not.toContain('sub_01hs');
   });
 
   it('does not resurrect a removed license from stale sync data (local tombstone)', async () => {
     const { ProtonPremium } = loadPremium({
       localData: { _licCleared: 1700000000000 },
-      syncData: { _premiumKey: 'sub_01hstaleremoved' },
+      syncData: { _premiumKey: 'sub_01hstttttttttttttttttttttt' },
     });
     await ProtonPremium.init();
     expect(ProtonPremium.getStatus().licensed).toBe(false);
@@ -130,7 +130,7 @@ describe('license sync respects the settings-sync toggle', () => {
 
   it('honours a removal tombstone arriving via sync from another device', async () => {
     const { ProtonPremium } = loadPremium({
-      syncData: { _premiumKey: 'sub_01hremovedaway', _licCleared: 1700000000000 },
+      syncData: { _premiumKey: 'sub_01hrmmmmmmmmmmmmmmmmmmmmmm', _licCleared: 1700000000000 },
     });
     await ProtonPremium.init();
     expect(ProtonPremium.getStatus().licenseKeyMasked).toBe(null);
@@ -138,7 +138,7 @@ describe('license sync respects the settings-sync toggle', () => {
 
   it('sets the tombstone on license removal so it cannot come back', async () => {
     const { ProtonPremium, local } = loadPremium({
-      localData: { _premiumKey: 'sub_01hactivenow' },
+      localData: { _premiumKey: 'sub_01hannnnnnnnnnnnnnnnnnnnnn' },
     });
     await ProtonPremium.init();
     await ProtonPremium.removeLicenseKey();

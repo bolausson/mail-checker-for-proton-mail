@@ -82,6 +82,45 @@ describe('placeholders survive translation', () => {
       expect(strings[loc].licenseKeyHint).toContain('txn_');
     }
   });
+
+  it('the options page placeholders keep what must not be translated', () => {
+    for (const loc of [...locales, 'en']) {
+      expect(strings[loc].licenseKeyPlaceholder, loc).toMatch(/^sub_… \S+ txn_…$/);
+      expect(strings[loc].customCssPlaceholder, loc).toMatch(/^\/\* .+ \*\/$/);
+      expect(strings[loc].codePatternRegexPlaceholder.endsWith('code\\s*(\\d{6})'), loc).toBe(true);
+    }
+  });
+
+  // The regex field (monospace, about 360 px wide) shows some 46 characters,
+  // and its example comes last: a longer text cuts off the one part the
+  // placeholder is there for. The capture group is explained next to the
+  // field (codeDetectionHint, patternAddHint), so the text only names it.
+  it('the regex placeholder is short enough that its example shows in the field', () => {
+    for (const loc of [...locales, 'en']) {
+      expect(strings[loc].codePatternRegexPlaceholder.length, loc).toBeLessThanOrEqual(32);
+    }
+  });
+});
+
+describe('the pages\' placeholders', () => {
+  const read = (...p) => readFileSync(join(__dirname, '..', ...p), 'utf-8');
+  // A default value, not a sentence: the Drive folder's name.
+  const LITERAL = new Set(['drive-default-folder']);
+
+  it('every placeholder on the options page is translated, its key in English', () => {
+    const html = read('options', 'options.html');
+    const untranslated = [];
+    const missing = [];
+    for (const m of html.matchAll(/<(?:input|textarea)\b[^>]*\bplaceholder="[^"]*"[^>]*>/g)) {
+      const tag = m[0];
+      const id = (/\bid="([^"]+)"/.exec(tag) || [])[1] || '?';
+      const key = (/\bdata-i18n-placeholder="([^"]+)"/.exec(tag) || [])[1];
+      if (!key) { if (!LITERAL.has(id)) untranslated.push(id); continue; }
+      if (typeof strings.en[key] !== 'string') missing.push(id + ': ' + key);
+    }
+    expect(untranslated).toEqual([]);
+    expect(missing).toEqual([]);
+  });
 });
 
 describe('license strings', () => {

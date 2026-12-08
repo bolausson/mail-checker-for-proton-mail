@@ -1,4 +1,4 @@
-# Mail Checker for Proton Mail
+# Mail Checker for Proton Mail (unofficial)
 
 **Mail Checker for Proton Mail** is a browser extension for Firefox and Chrome that shows
 your unread Proton Mail count on the toolbar, notifies you of new mail and lets you read it
@@ -62,10 +62,10 @@ compares the two.
   messages
 - In Firefox, email (mailto:) links on web pages open in Mail Checker's compose window,
   filled in from the link, when compose is set to the popup; otherwise in Proton Mail on
-  the web. Choose "Mail Checker for Proton Mail" when Firefox asks which application to
-  use (it asks again after each extension update). In private windows, where it is offered
-  only when the extension may run there, links open in Proton Mail on the web, so nothing
-  leaves private browsing
+  the web. Choose "Mail Checker for Proton Mail (unofficial)" when Firefox asks which
+  application to use (it asks again after each extension update). In private windows,
+  where it is offered only when the extension may run there, links open in Proton Mail on
+  the web, so nothing leaves private browsing
 - Send, reply and forward from any +alias of your Proton addresses
   (`name+shop@yourdomain`), even one that has never received mail, and choose which of
   your addresses a new mail comes from
@@ -150,9 +150,11 @@ signed-in Proton session.
 **Does ending sessions in Proton sign Mail Checker out?** Yes. If you revoke those sessions in
 your Proton account (**Security and privacy → Session management**), or use Proton's option to
 sign out on all devices, Mail Checker is signed out too, and you need to sign that account in
-again. Removing an account in Mail Checker also tries to end its Proton session, which can fail
-after a long idle period; uninstalling the extension does not end sessions. Proton ends unused
-sessions on its own after a while.
+again. Removing an account in Mail Checker also ends its Proton session, as do cancelling a
+sign-in halfway and signing the same account in again. This is best effort: when Proton cannot be
+reached or refuses, the session stays (removing an account waits up to 10 seconds for Proton's
+answer). Uninstalling the extension does not end sessions. Proton ends unused sessions on its own
+after a while.
 
 ## License
 

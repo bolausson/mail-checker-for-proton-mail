@@ -388,6 +388,7 @@ function listView(premium) {
       return li;
     },
     _syncCollapseAllBtn: () => {},
+    _restoreFocusedMessage: () => {},
     _showReauthForm: () => {},
   }, ['_accountSections']);
   return { ...b, ...fns, messageList, emptyInbox };

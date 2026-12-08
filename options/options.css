@@ -37,7 +37,15 @@ body {
 h1 {
   font-size: 18px;
   font-weight: 600;
-  margin-bottom: 20px;
+  margin-bottom: 2px;
+}
+
+/* "(unofficial)" under the title, as in the popup header; it keeps the
+   20px the title used to leave before the first section. */
+.app-unofficial {
+  margin: 0 0 20px;
+  font-size: 11px;
+  color: var(--text-secondary);
 }
 
 h2 {

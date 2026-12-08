@@ -767,6 +767,69 @@ const ProtonAccounts = (() => {
   // the user to enter their separate mailbox password so we can derive the
   // key passphrase. In-memory only.
   let _pendingMailboxPwd = null;
+  // Pending human verification of a sign-in whose user lookup Proton wants
+  // verified first (ownership by a code sent by email or SMS; see
+  // ProtonAuth._completeLogin): the half-finished session, the challenge and
+  // the password, until the user has done it in the verification tab
+  // (submitHumanVerification). In-memory only.
+  let _pendingVerification = null;
+  // Sign-ins past their last step whose account is being saved
+  // (_finishPending): a Cancel still reaches them until it is.
+  const _finishingSignIns = new Set();
+
+  // The sessions the three slots hold, copied to session storage (memory
+  // only, gone with the browser, or with an update, reload or disable of the
+  // extension). The browser stops an idle background, and
+  // the slots go with it: nothing could end those sessions any more. The next
+  // background ends the ones no slot or account holds (endOrphanedHalfSessions),
+  // so a step left unfinished leaves no session at Proton until it expires.
+  // The UID and the tokens only, never a password.
+  const HELD_SESSIONS_KEY = 'heldHalfSessions';
+  function _syncHeldSessions() {
+    try {
+      const area = browser.storage && browser.storage.session;
+      if (!area) return;
+      const held = [_pending2FA, _pendingMailboxPwd, _pendingVerification]
+        .filter((p) => p && p.uid)
+        .map((p) => ({ uid: p.uid, accessToken: p.accessToken, refreshToken: p.refreshToken }));
+      Promise.resolve(held.length ? area.set({ [HELD_SESSIONS_KEY]: held }) : area.remove(HELD_SESSIONS_KEY))
+        .catch(() => {});
+    } catch (_) { /* best effort: never in a sign-in's way */ }
+  }
+
+  // What an earlier background left there, read once as this one loads,
+  // before it can hold a step of its own and write over it.
+  const _heldAtStart = (() => {
+    try {
+      const area = browser.storage && browser.storage.session;
+      return area ? Promise.resolve(area.get(HELD_SESSIONS_KEY)).catch(() => ({})) : Promise.resolve({});
+    } catch (_) { return Promise.resolve({}); }
+  })();
+  let _orphansEnded = false;
+
+  /**
+   * At background start, once the accounts are loaded: end the half-finished
+   * sessions an earlier background held when the browser stopped it
+   * (_syncHeldSessions, _heldAtStart). A session that a slot or an account
+   * holds now is kept (a step started since, or a sign-in that was being
+   * saved). Once per background.
+   */
+  async function endOrphanedHalfSessions() {
+    if (_orphansEnded) return;
+    _orphansEnded = true;
+    const got = await _heldAtStart;
+    const held = got && got[HELD_SESSIONS_KEY];
+    if (!Array.isArray(held) || !held.length) return;
+    const live = new Set([_pending2FA, _pendingMailboxPwd, _pendingVerification, ..._finishingSignIns]
+      .filter(Boolean).map((p) => p.uid));
+    for (const account of _accounts) if (account.uid) live.add(account.uid);
+    for (const session of held) {
+      if (session && typeof session.uid === 'string' && session.uid && !live.has(session.uid)) {
+        ProtonAuth.endSession(session, 'abandoned');
+      }
+    }
+    _syncHeldSessions();
+  }
 
   /**
    * Shared tail of every login variant (password, 2FA, FIDO2, two-password).
@@ -858,6 +921,11 @@ const ProtonAccounts = (() => {
 
     /** Adopt a freshly minted session into an account we already have. */
     const _adoptSession = async (account, foundBy) => {
+      // The session the account held until now, when the new sign-in replaces
+      // it: nobody uses it any more, so it is ended once the new one is saved
+      // (not waited for).
+      const replaced = account.uid && account.uid !== result.uid
+        ? { uid: account.uid, accessToken: account.accessToken, refreshToken: account.refreshToken } : null;
       account.uid = result.uid;
       account.accessToken = result.accessToken;
       account.refreshToken = result.refreshToken;
@@ -873,6 +941,7 @@ const ProtonAccounts = (() => {
       account.sessionCreatedAt = Date.now();
       account.lastRefreshAt = Date.now();
       await _save();
+      if (replaced) ProtonAuth.endSession(replaced, 'superseded');
       await unlockKeys(account.id);
       debugLog('[ProtonAccounts] Re-authenticated existing account' +
         (reauthLabel ? ' (' + reauthLabel + ')' : '') + ' by ' + foundBy + ':', account.email);
@@ -885,7 +954,10 @@ const ProtonAccounts = (() => {
     // their own account or silently create a duplicate.
     const existing = _accounts.find(a => a.uid === result.uid) ||
       ProtonAccountLimit.findByLogin(_accounts, matchUser);
-    if (existing) return _adoptSession(existing, 'session/identifier');
+    if (existing) {
+      _stopIfCancelled(opts.pending, result);
+      return _adoptSession(existing, 'session/identifier');
+    }
 
     // Enrich: display email from /addresses.
     let email = initialEmail;
@@ -916,6 +988,8 @@ const ProtonAccounts = (() => {
       (userId && a.userId && a.userId === userId) ||
       ProtonAccountLimit.matchesLogin(a, email));
     if (knownNow) {
+      // The lookups above take a moment: a Cancel that came meanwhile wins.
+      _stopIfCancelled(opts.pending, result);
       if (!knownNow.userId && userId) knownNow.userId = userId;
       return _adoptSession(knownNow, 'identity');
     }
@@ -929,9 +1003,7 @@ const ProtonAccounts = (() => {
         ProtonAccountLimit.blocksNewAccount({
           accounts: _accounts, isPremium: ProtonPremium.isPremium(),
         })) {
-      try {
-        await _rawRequest(result.uid, result.accessToken, 'DELETE', 'auth/v4');
-      } catch (e) { /* best-effort revoke of the unused session */ }
+      await ProtonAuth.endSession(result, 'refused');
       debugLog('[ProtonAccounts] Refused second account on free tier');
       throw new Error('PREMIUM_REQUIRED');
     }
@@ -964,6 +1036,7 @@ const ProtonAccounts = (() => {
       account.color = _pickDistinctAccountColor();
     }
 
+    _stopIfCancelled(opts.pending, result);
     _accounts.push(account);
     await _save();
 
@@ -977,20 +1050,239 @@ const ProtonAccounts = (() => {
     return account.id;
   }
 
-  /** Add a new account via SRP login. Returns the account ID or 2FA prompt. */
-  async function login(username, password, captchaToken) {
+  /**
+   * A half-finished sign-in (a 2FA, security-key, mailbox-password or
+   * verification step) that another one has just replaced in its slot:
+   * started over, or another popup's. Nobody will finish it, so its session
+   * is ended, unless a check of it is running right now: that check holds its
+   * own copy and finishes it, or ends it when it fails (_checkPendingStep).
+   */
+  function _abandonPending(old, next) {
+    if (old && old !== next && !old.checking) ProtonAuth.endSession(old, 'superseded');
+  }
+
+  /** Whether a slot still holds this half-finished sign-in. */
+  function _holdsPending(pending) {
+    return _pending2FA === pending || _pendingMailboxPwd === pending || _pendingVerification === pending;
+  }
+
+  /** A finishing sign-in the user cancelled meanwhile: its session is ended
+   *  and nothing is saved (SIGN_IN_CANCELLED, which a won Cancel expects). */
+  function _stopIfCancelled(pending, result) {
+    if (!pending || !pending.cancelled) return;
+    ProtonAuth.endSession(result, 'cancelled');
+    throw new Error('SIGN_IN_CANCELLED');
+  }
+
+  /**
+   * One check of a half-finished sign-in: a 2FA code, a security key, a
+   * mailbox password, a verification. Cancel wins: cancelled while the check
+   * ran, the session it leaves behind is ended and the sign-in stops
+   * (SIGN_IN_CANCELLED), so a check that succeeded adds no account. Keys this
+   * version cannot read end the sign-in too, as no retry can change that.
+   * Any other failure keeps the step for another try, unless another sign-in
+   * took its slot meanwhile: then nothing can reach it any more, and its
+   * session is ended. `pending` is the caller's copy: a second popup can put
+   * its own sign-in into the slot meanwhile.
+   */
+  async function _checkPendingStep(pending, check) {
+    pending.checking = true;
+    let result;
+    try {
+      result = await check();
+    } catch (err) {
+      pending.checking = false;
+      if (pending.cancelled) {
+        ProtonAuth.endSession(pending, 'cancelled');
+        throw new Error('SIGN_IN_CANCELLED');
+      }
+      if (err && (err.code === 'PQC_UNSUPPORTED' || err.code === 'NO_USER_KEYS')) {
+        ProtonAuth.endSession(pending, 'refused');
+        if (_pending2FA === pending) _pending2FA = null;
+        if (_pendingMailboxPwd === pending) _pendingMailboxPwd = null;
+        if (_pendingVerification === pending) _pendingVerification = null;
+      } else if (!pending.done && !_holdsPending(pending)) {
+        // Not after a check of the same step that succeeded (two quick
+        // submits): its account holds this session now.
+        ProtonAuth.endSession(pending, 'superseded');
+      }
+      // A step kept for another try may hold refreshed tokens by now.
+      _syncHeldSessions();
+      throw err;
+    }
+    pending.checking = false;
+    pending.done = true;
+    if (pending.cancelled) {
+      ProtonAuth.endSession(result, 'cancelled');
+      throw new Error('SIGN_IN_CANCELLED');
+    }
+    return result;
+  }
+
+  /**
+   * The tail of a sign-in that passed its last step: the account is added or
+   * re-authenticated, and until it is saved a Cancel still wins
+   * (_stopIfCancelled), as the lookups before that take a moment.
+   */
+  async function _finishPending(pending, result, opts) {
+    _finishingSignIns.add(pending);
+    try {
+      return await _completeLoginWithResult(result, { ...opts, pending });
+    } finally {
+      _finishingSignIns.delete(pending);
+    }
+  }
+
+  /** The user cancelled a sign-in at its 2FA, security-key, mailbox-password
+   *  or verification step: its session is ended now, or, while a check of it
+   *  is running, by that check when it returns (_checkPendingStep), or, while
+   *  its account is being saved, before that (_finishPending). */
+  function cancelPendingAuth() {
+    for (const pending of [_pending2FA, _pendingMailboxPwd, _pendingVerification]) {
+      if (!pending) continue;
+      pending.cancelled = true;
+      if (!pending.checking) ProtonAuth.endSession(pending, 'cancelled');
+    }
+    for (const pending of _finishingSignIns) pending.cancelled = true;
+    _pending2FA = null;
+    _pendingMailboxPwd = null;
+    _pendingVerification = null;
+    _syncHeldSessions();
+  }
+
+  /**
+   * Keep a sign-in whose user lookup Proton wants verified first, for
+   * submitHumanVerification: the half-finished session with its challenge,
+   * and how to finish it (the options of the flow it came from). Replaces,
+   * and ends, one kept before. Answers the caller with the challenge.
+   */
+  function _holdVerification(result, finish) {
+    _abandonPending(_pendingVerification, result);
+    result._finish = finish;
+    _pendingVerification = result;
+    _syncHeldSessions();
+    debugLog('[ProtonAccounts] Human verification required for the user lookup');
+    return {
+      needsHumanVerification: true,
+      humanVerificationToken: result.humanVerificationToken,
+      verificationMethods: result.verificationMethods,
+    };
+  }
+
+  /** The pending mailbox password came back from a verified lookup that
+   *  showed it wrong (submitHumanVerification): the popup says so in its
+   *  sign-in error line under the empty mailbox-password form. */
+  function pendingMailboxPasswordWasWrong() {
+    return !!(_pendingMailboxPwd && _pendingMailboxPwd._wrongPassword);
+  }
+
+  /** The challenge of the sign-in held for human verification, or null: an
+   *  answer is for this sign-in only if its page showed this challenge. */
+  function heldVerificationChallenge() {
+    return _pendingVerification ? _pendingVerification.humanVerificationToken || null : null;
+  }
+
+  /**
+   * Finish a sign-in held for human verification, with what Proton's
+   * verification page returned (its token and the method it reports as the
+   * type): the user lookup again on the same session (ProtonAuth.resumeLogin),
+   * then the account as the flow it came from would have added it. Proton
+   * asking again (a new challenge) holds it again and answers with that.
+   * A mailbox password the verified lookup shows to be wrong goes back to its
+   * step on the verified session, as without the verification, for another
+   * try. Another sign-in that took the slot meanwhile keeps it: this one then
+   * ends rather than holding a step again (SIGN_IN_CANCELLED).
+   */
+  async function submitHumanVerification(token, tokenType) {
+    const pending = _pendingVerification;
+    if (!pending) throw new Error('No pending verification');
+
+    debugLog('[ProtonAccounts] Submitting the human verification...');
+    const finish = pending._finish || {};
+    const result = await _checkPendingStep(pending, async () => {
+      const resumed = await ProtonAuth.resumeLogin(pending, token, tokenType);
+      // A two-password sign-in: the mailbox password is checked against the
+      // user's key now that the lookup has answered (_checkMailboxPassword).
+      if (!resumed.needsHumanVerification && finish.validateMailbox) {
+        try {
+          await _validateMailboxKey(resumed);
+        } catch (err) {
+          if (!err || err.message !== WRONG_MAILBOX_PASSWORD) throw err;
+          return {
+            needsMailboxPassword: true,
+            uid: resumed.uid,
+            accessToken: resumed.accessToken,
+            refreshToken: resumed.refreshToken,
+            passwordMode: pending.passwordMode,
+            _username: finish.matchUser || '',
+            _wrongPassword: true,
+          };
+        }
+      }
+      return resumed;
+    });
+    const stillHeld = _pendingVerification === pending;
+    if (stillHeld) _pendingVerification = null;
+    _syncHeldSessions();
+
+    if (result.needsHumanVerification || result.needsMailboxPassword) {
+      if (!stillHeld) {
+        // Another sign-in holds the step now, and only it can be finished.
+        ProtonAuth.endSession(result, 'superseded');
+        throw new Error('SIGN_IN_CANCELLED');
+      }
+      if (result.needsHumanVerification) return _holdVerification(result, finish);
+      _abandonPending(_pendingMailboxPwd, result);
+      _pendingMailboxPwd = result;
+      _syncHeldSessions();
+      debugLog('[ProtonAccounts] Mailbox password wrong after the verification: asked again');
+      return { needsMailboxPassword: true };
+    }
+    const { validateMailbox: _checked, ...opts } = finish;
+    return _finishPending(pending, result, { ...opts, initialUserId: result.userId || opts.initialUserId || '' });
+  }
+
+  /** Give up a sign-in held for human verification (its tab expired or was
+   *  left, or another sign-in took over): its session is ended now, or by a
+   *  check of it running right now when that returns. */
+  function dropPendingVerification(reason) {
+    const pending = _pendingVerification;
+    if (!pending) return;
+    _pendingVerification = null;
+    _syncHeldSessions();
+    pending.cancelled = true;
+    if (!pending.checking) ProtonAuth.endSession(pending, reason || 'cancelled');
+  }
+
+  /** Add a new account via SRP login. Returns the account ID or the next step
+   *  (2FA, mailbox password, or human verification of the user lookup).
+   *  `hv`: a solved human verification for the sign-in request itself. */
+  async function login(username, password, hv) {
     debugLog('[ProtonAccounts] Logging in');
 
-    const result = await ProtonAuth.login(username, password, captchaToken);
+    const result = await ProtonAuth.login(username, password, hv);
+
+    if (result.needsHumanVerification) {
+      return _holdVerification(result, {
+        matchUser: username,
+        initialEmail: username,
+        initialUserId: '',
+        usernameFor: () => username,
+      });
+    }
 
     if (result.needs2FA) {
+      _abandonPending(_pending2FA, result);
       _pending2FA = result;
+      _syncHeldSessions();
       debugLog('[ProtonAccounts] 2FA required, type:', result.twoFactorType);
       return { needs2FA: true, twoFactorType: result.twoFactorType };
     }
 
     if (result.needsMailboxPassword) {
+      _abandonPending(_pendingMailboxPwd, result);
       _pendingMailboxPwd = result;
+      _syncHeldSessions();
       debugLog('[ProtonAccounts] Mailbox password required (two-password account)');
       return { needsMailboxPassword: true };
     }
@@ -1005,50 +1297,60 @@ const ProtonAccounts = (() => {
 
   /** Complete 2FA login with a TOTP code. */
   async function submit2FA(code) {
-    if (!_pending2FA) throw new Error('No pending 2FA session');
+    const partialSession = _pending2FA;
+    if (!partialSession) throw new Error('No pending 2FA session');
 
     debugLog('[ProtonAccounts] Submitting 2FA code...');
-    const result = await ProtonAuth.submit2FA(_pending2FA, code);
-    const partialSession = _pending2FA;
-    _pending2FA = null;
+    const result = await _checkPendingStep(partialSession, () => ProtonAuth.submit2FA(partialSession, code));
+    // The slot is this sign-in's still, unless another popup has started one.
+    if (_pending2FA === partialSession) _pending2FA = null;
+    _syncHeldSessions();
 
     // Two-password account: SRP+2FA done, but keys still need the mailbox
     // password. Defer to the mailbox-password prompt.
     if (result.needsMailboxPassword) {
+      _abandonPending(_pendingMailboxPwd, result);
       _pendingMailboxPwd = result;
+      _syncHeldSessions();
       debugLog('[ProtonAccounts] Mailbox password required after 2FA');
       return { needsMailboxPassword: true };
     }
 
     const pendingUser = partialSession._username || '';
-    return _completeLoginWithResult(result, {
+    const opts = {
       matchUser: pendingUser,
       initialEmail: pendingUser || '',
       initialUserId: '',
       usernameFor: (email) => email,
       label: '2FA',
-    });
+    };
+    if (result.needsHumanVerification) return _holdVerification(result, opts);
+    return _finishPending(partialSession, result, opts);
   }
 
   /** Complete 2FA login with a FIDO2/WebAuthn credential. */
   async function submitFIDO2(fido2Response) {
-    if (!_pending2FA) throw new Error('No pending 2FA session');
+    const partialSession = _pending2FA;
+    if (!partialSession) throw new Error('No pending 2FA session');
 
     debugLog('[ProtonAccounts] Submitting FIDO2 credential...');
-    const result = await ProtonAuth.submitFIDO2(_pending2FA, fido2Response);
-    const pendingUser = _pending2FA._username || '';
-    _pending2FA = null;
+    const result = await _checkPendingStep(partialSession, () => ProtonAuth.submitFIDO2(partialSession, fido2Response));
+    const pendingUser = partialSession._username || '';
+    if (_pending2FA === partialSession) _pending2FA = null;
+    _syncHeldSessions();
 
     // Two-password account: defer to mailbox-password prompt.
     if (result.needsMailboxPassword) {
+      _abandonPending(_pendingMailboxPwd, result);
       _pendingMailboxPwd = result;
+      _syncHeldSessions();
       debugLog('[ProtonAccounts] Mailbox password required after FIDO2');
       return { needsMailboxPassword: true };
     }
 
     // Same upsert/enrich tail as the other login variants. Note: FIDO2 stays
     // silent on an /addresses failure and has no initial email fallback.
-    return _completeLoginWithResult(result, {
+    const opts = {
       matchUser: pendingUser,
       initialEmail: '',
       initialUserId: '',
@@ -1056,12 +1358,17 @@ const ProtonAccounts = (() => {
       warnOnEmailError: false,
       label: 'FIDO2',
       reauthLabel: 'FIDO2',
-    });
+    };
+    if (result.needsHumanVerification) return _holdVerification(result, opts);
+    return _finishPending(partialSession, result, opts);
   }
 
   // Proton's SESSION_LIMIT_REACHED (API_CUSTOM_ERROR_CODES), a sign-in refusal.
   // auth.js maps it for the other sign-in steps; never a reason to flag an account.
   const ERROR_CODE_SESSION_LIMIT = 10406;
+  // A mailbox password that does not open the user's key. The popup knows
+  // this message and shows its own text for it.
+  const WRONG_MAILBOX_PASSWORD = 'Mailbox password is incorrect';
 
   /**
    * Complete login for a two-password (legacy) account. Called after the user
@@ -1069,10 +1376,33 @@ const ProtonAccounts = (() => {
    * the mailbox password (NOT the SRP login password) and unlocks keys.
    */
   async function submitMailboxPassword(mailboxPassword) {
-    if (!_pendingMailboxPwd) throw new Error('No pending mailbox password session');
+    const pending = _pendingMailboxPwd;
+    if (!pending) throw new Error('No pending mailbox password session');
 
     debugLog('[ProtonAccounts] Submitting mailbox password...');
-    const pending = _pendingMailboxPwd;
+    const result = await _checkPendingStep(pending, () => _checkMailboxPassword(pending, mailboxPassword));
+    // The slot is this sign-in's still, unless another popup has started one.
+    if (_pendingMailboxPwd === pending) _pendingMailboxPwd = null;
+    _syncHeldSessions();
+
+    // Same upsert/enrich tail as the other login variants.
+    const pendingUser = pending._username || '';
+    const opts = {
+      matchUser: pendingUser,
+      initialEmail: pendingUser || '',
+      initialUserId: result.userId || '',
+      usernameFor: (email) => pendingUser || email,
+      label: 'two-password',
+      reauthLabel: 'two-password',
+    };
+    // The mailbox password is checked once the verified lookup has answered.
+    if (result.needsHumanVerification) return _holdVerification(result, { ...opts, validateMailbox: true });
+    return _finishPending(pending, result, opts);
+  }
+
+  /** The key password the mailbox password gives, checked against the user's
+   *  key before any account state changes, so a wrong one can be retried. */
+  async function _checkMailboxPassword(pending, mailboxPassword) {
     let result;
     try {
       result = await ProtonAuth.submitMailboxPassword(pending, mailboxPassword);
@@ -1081,15 +1411,24 @@ const ProtonAccounts = (() => {
       console.warn('[ProtonAccounts] Mailbox password submission failed:', _errForLog(err));
       throw err;
     }
+    // Proton wants the user lookup verified first: checked after that step.
+    if (result && result.needsHumanVerification) return result;
+    await _validateMailboxKey(result);
+    return result;
+  }
 
-    // Wrong-mailbox-password failures don't surface from _completeLogin: bcrypt
-    // produces a deterministic-but-wrong keyPassword that only fails when we
-    // try to PGP-decrypt the user's private key. Validate inline BEFORE
-    // mutating any account state, so a retry is possible.
+  /**
+   * Wrong-mailbox-password failures don't surface from _completeLogin: bcrypt
+   * produces a deterministic-but-wrong keyPassword that only fails when we try
+   * to PGP-decrypt the user's private key. Validated BEFORE any account state
+   * changes, so a retry is possible. The user's keys come from the lookup
+   * _completeLogin has just made (result._user), the verified one after a
+   * human verification; asked again only if a result lacks them.
+   */
+  async function _validateMailboxKey(result) {
     try {
-      const userResult = await _rawRequest(
-        result.uid, result.accessToken, 'GET', 'core/v4/users');
-      const user = userResult && userResult.User;
+      const user = result && result._user ? result._user
+        : ((await _rawRequest(result.uid, result.accessToken, 'GET', 'core/v4/users')) || {}).User;
       if (!user || !user.Keys || user.Keys.length === 0) {
         throw new Error('No user keys found');
       }
@@ -1112,23 +1451,11 @@ const ProtonAccounts = (() => {
       // Wrong mailbox password (or unrelated key error). Pending session is
       // intentionally preserved so the user can retry.
       debugLog('[ProtonAccounts] Mailbox password validation failed:', err.message);
-      const e = new Error('Mailbox password is incorrect');
+      const e = new Error(WRONG_MAILBOX_PASSWORD);
       e.cause = err;
       throw e;
     }
-
-    _pendingMailboxPwd = null;
-
-    // Same upsert/enrich tail as the other login variants.
-    const pendingUser = pending._username || '';
-    return _completeLoginWithResult(result, {
-      matchUser: pendingUser,
-      initialEmail: pendingUser || '',
-      initialUserId: result.userId || '',
-      usernameFor: (email) => pendingUser || email,
-      label: 'two-password',
-      reauthLabel: 'two-password',
-    });
+    return result;
   }
 
   function getFIDO2Options() {
@@ -1305,15 +1632,19 @@ const ProtonAccounts = (() => {
   async function removeAccount(id) {
     const account = getAccount(id);
     if (account && account.uid && account.accessToken) {
-      try {
-        await _rawRequest(account.uid, account.accessToken, 'DELETE', 'auth/v4');
-      } catch (_) {
-        // Best-effort: session may already be expired
-      }
+      // Removing an account is Mail Checker's sign-out: its Proton session is
+      // ended too, also when its access token ran out after half an hour
+      // without a request (refreshed once for that, and the refreshed tokens
+      // kept nowhere). Waited for, at most 10 seconds (ProtonAuth.endSession).
+      await ProtonAuth.endSession({
+        uid: account.uid, accessToken: account.accessToken, refreshToken: account.refreshToken,
+      }, 'removed');
     }
     _accounts = _accounts.filter(a => a.id !== id);
     invalidateBootstrap(id);
     try { ProtonAIAssistant.clearCapability(id); } catch (_) { /* module optional */ }
+    // Its notifications go with it; this must never fail the removal.
+    try { await ProtonNotifier.forgetAccount(id, account && account.email); } catch (_) { /* best effort */ }
     await _save();
     // Keep the persisted message cache in step with the accounts: drop the whole
     // thing once the last account is gone (there is no global "logout": removing
@@ -1373,8 +1704,14 @@ const ProtonAccounts = (() => {
     } catch (_) { /* tracing must never break a request */ }
   }
 
-  /** Raw authenticated request (no retry logic). */
-  async function _rawRequest(uid, accessToken, method, path, { params, data } = {}) {
+  /**
+   * Raw authenticated request (no retry logic). `cache` is the fetch cache
+   * mode, for a route whose answer the browser may otherwise keep: the API
+   * sends key lookups with "Cache-Control: max-age=3600, must-revalidate,
+   * private" (measured 2026-12-05), so they pass 'no-cache', as Proton's own
+   * client does for this lookup.
+   */
+  async function _rawRequest(uid, accessToken, method, path, { params, data, cache } = {}) {
     let url = `${BASE_URL}/${path}`;
     if (params) {
       url += '?' + new URLSearchParams(params).toString();
@@ -1384,6 +1721,7 @@ const ProtonAccounts = (() => {
 
     const opts = { method, headers, credentials: 'omit' };
     if (data) opts.body = JSON.stringify(data);
+    if (cache) opts.cache = cache;
 
     const resp = await fetch(url, opts);
     if (!resp.ok) {
@@ -1722,7 +2060,29 @@ const ProtonAccounts = (() => {
       });
     }
     debugLog('[ProtonAccounts] Refreshing tokens for', account.email);
-    const result = await ProtonAuth.refreshSession(account.uid, account.refreshToken);
+    const uid = account.uid;
+    let result;
+    try {
+      result = await ProtonAuth.refreshSession(uid, account.refreshToken);
+    } catch (err) {
+      // A new sign-in replaced this session while the refresh ran, and ended
+      // the old one (_adoptSession), which is likely why this refresh failed.
+      // The account holds the new session: nothing to flag, the caller
+      // retries with it.
+      if (account.uid !== uid) {
+        debugLog('[ProtonAccounts] Refresh of a replaced session failed; the new session is untouched', account.email);
+        return;
+      }
+      throw err;
+    }
+    // A new sign-in replaced this session while the refresh ran (_adoptSession):
+    // these tokens are the old session's and must not land on the account,
+    // which holds the new one now. The old session is ended with them.
+    if (account.uid !== uid) {
+      debugLog('[ProtonAccounts] Session replaced during a refresh; dropping the old tokens', account.email);
+      ProtonAuth.endSession({ uid, accessToken: result.accessToken, refreshToken: result.refreshToken }, 'superseded');
+      return;
+    }
     const tokenChanged = result.refreshToken && result.refreshToken !== account.refreshToken;
     account.accessToken = result.accessToken;
     if (result.refreshToken) account.refreshToken = result.refreshToken;
@@ -2457,22 +2817,35 @@ const ProtonAccounts = (() => {
   // Sender public keys cache for attachment signature verification,
   // keyed by `${accountId}:${email}`. In-memory only; cleared with the SW.
   // Bounded because the key space is every sender the user ever reads: a
-  // Firefox event page can live for days, and each entry holds parsed OpenPGP
-  // key objects rather than a small string. Oldest-inserted is evicted first
-  // (Map preserves insertion order); a re-fetch is one cheap request.
+  // background kept busy by events can live long, and each entry holds parsed
+  // OpenPGP key objects rather than a small string. Oldest-inserted is evicted
+  // first (Map preserves insertion order); a re-fetch is one cheap request.
   const _senderKeyCache = new Map();
   const SENDER_KEY_CACHE_MAX = 500;
+  // How long an entry is used: Proton's own default for verification keys
+  // (verificationPreferences.ts). After that a sender's new or changed key is
+  // seen, where a never-expiring entry logged a false "FAILED" for it.
+  const SENDER_KEY_CACHE_MS = 5 * 60 * 1000;
 
   /** Fetch a sender's public keys (internal Proton senders only: external
    *  senders have no keys at this endpoint). Best-effort: returns []. */
   async function _getSenderPublicKeys(accountId, email) {
     const cacheKey = `${accountId}:${email.toLowerCase()}`;
-    if (_senderKeyCache.has(cacheKey)) return _senderKeyCache.get(cacheKey);
+    const hit = _senderKeyCache.get(cacheKey);
+    if (hit) {
+      // A negative age is a clock stepped back: never trust that as fresh.
+      const age = Date.now() - hit.at;
+      if (age >= 0 && age < SENDER_KEY_CACHE_MS) return hit.keys;
+      _senderKeyCache.delete(cacheKey);
+    }
     let keys = [];
     let looked = false;
     try {
+      // Not from the browser cache (see _rawRequest), so a lookup reads the
+      // keys the server has now. For SENDER_KEY_CACHE_MS after it, the next
+      // ones are answered by _senderKeyCache above.
       const keyResult = await request(accountId, 'GET', 'core/v4/keys', {
-        params: { Email: email },
+        params: { Email: email }, cache: 'no-cache',
       });
       // One unreadable key must not lose the sender's other keys: a
       // post-quantum sender publishes a v6 key alongside their v4 one, and
@@ -2491,9 +2864,9 @@ const ProtonAccounts = (() => {
       debugLog('[ProtonAccounts] Sender key lookup failed for', email, ':', e.message);
     }
     // Cache only a lookup that actually completed. Caching a thrown request
-    // would pin an empty key set for the life of the worker (days on a Firefox
-    // event page), silently disabling attachment signature verification for
-    // that sender after one transient network error. An empty result from a
+    // would pin an empty key set for the entry's life, silently disabling
+    // attachment signature verification for that sender after one transient
+    // network error. An empty result from a
     // request that SUCCEEDED is a genuine external sender and stays cached:
     // that is the common case and re-querying it every time would be wasteful.
     if (!looked) return keys;
@@ -2503,7 +2876,7 @@ const ProtonAccounts = (() => {
       // which would need a re-insert on every hit for no real benefit here).
       _senderKeyCache.delete(_senderKeyCache.keys().next().value);
     }
-    _senderKeyCache.set(cacheKey, keys);
+    _senderKeyCache.set(cacheKey, { keys, at: Date.now() });
     return keys;
   }
 
@@ -3022,6 +3395,31 @@ const ProtonAccounts = (() => {
         // Whether the popup may offer a +alias of it (ProtonSenderAlias.canCarry).
         CanAlias: ProtonSenderAlias.canCarry(a),
       }));
+  }
+
+  /**
+   * The email of the user's own address `addressId` (a received message's
+   * AddressID), whatever its Status or Send. Reply all leaves out the address
+   * the mail was delivered to, as Proton does (WebClients mail-message
+   * messageDraft.ts), also when that address cannot send (a free plan's
+   * pm.me address) and so is not in getAddresses(): the popup asks for it
+   * (GET_ADDRESS_EMAIL) only then. From the session copy of
+   * core/v4/addresses when it is fresh and knows the ID, else from the API.
+   * '' when the ID is unknown.
+   */
+  async function getAddressEmailById(accountId, addressId) {
+    if (!addressId) return '';
+    const account = getAccount(accountId);
+    if (!account) return '';
+    const find = (list) => {
+      const a = (list || []).find((x) => x && x.ID === addressId);
+      return (a && a.Email) || '';
+    };
+    const cached = await _readBootstrap(account).catch(() => null);
+    const fromCache = cached && cached.addrResult ? find(cached.addrResult.Addresses) : '';
+    if (fromCache) return fromCache;
+    const result = await request(accountId, 'GET', 'core/v4/addresses');
+    return find(result.Addresses);
   }
 
   /** Look up the API-level Address ID for an email on this account.
@@ -3801,6 +4199,36 @@ const ProtonAccounts = (() => {
   }
 
   /**
+   * The keys of a GET core/v4/keys answer that mail may be encrypted to.
+   * None for an outside recipient (RecipientType 2): our rule, as we send no
+   * PGP/MIME; Proton's composer would encrypt to a WKD key it gets back. For
+   * a Proton one, as Proton's clients pick them (WebClients keyFlags.ts,
+   * getPublicKeysEmailHelperWithKT.ts, publicKeys.ts,
+   * encryptionPreferences.ts): the keys without the "no encryption for email"
+   * flag, which is on every key of an address with end-to-end encryption off
+   * ("No E2EE mail"), and of those only keys that are not obsolete. A key
+   * without Flags counts as obsolete, as in Proton (hasBit on a missing value
+   * is false). `disabled`: the address has mail keys but none that may be
+   * used, which Proton's composer refuses to send to ("Primary key retrieved
+   * for Proton user is not valid for sending", PRIMARY_CANNOT_SEND in
+   * encryptionPreferences.ts). An answer that is no object is unknown, never
+   * "external": it throws, and the send is refused. Measured 2026-12-05: for
+   * an address with "No E2EE mail" the answer already is RecipientType 2
+   * with no keys.
+   */
+  function _mailEncryptionKeys(keyResult) {
+    const KEY_FLAG_NOT_OBSOLETE = 2;
+    const KEY_FLAG_EMAIL_NO_ENCRYPT = 4;
+    const RECIPIENT_TYPE_EXTERNAL = 2;
+    if (!keyResult || typeof keyResult !== 'object') throw new Error('KEYS_ANSWER_INVALID');
+    if (keyResult.RecipientType === RECIPIENT_TYPE_EXTERNAL) return { keys: [], disabled: false };
+    const flagsOf = (k) => (typeof k.Flags === 'number' ? k.Flags : 0);
+    const mail = (keyResult.Keys || []).filter((k) => k && k.PublicKey && !(flagsOf(k) & KEY_FLAG_EMAIL_NO_ENCRYPT));
+    const keys = mail.filter((k) => flagsOf(k) & KEY_FLAG_NOT_OBSOLETE);
+    return { keys, disabled: mail.length > 0 && keys.length === 0 };
+  }
+
+  /**
    * Build encryption packages for the Proton send endpoint.
    *
    * Proton's send model: the body is encrypted with a random AES-256 session key,
@@ -3808,8 +4236,10 @@ const ProtonAccounts = (() => {
    *
    * - Internal recipients (Proton users, Type=1): session key encrypted with
    *   recipient's PGP public key, fetched via GET /core/v4/keys?Email=...
+   *   (only the keys _mailEncryptionKeys lets mail use).
    * - External recipients (non-Proton, Type=4): session key sent in cleartext
-   *   (Proton's clear scheme: body is still encrypted in transit via TLS).
+   *   (Proton's clear scheme: body is still encrypted in transit via TLS). Also
+   *   a Proton address with end-to-end encryption off for mail, as in Proton.
    * - The user's own addresses (Type=1, never looked up): a recipient that is
    *   one of `ownAddresses` (ProtonSenderAlias.ownAddressFor), a +alias of one
    *   included, gets the session key encrypted to that address's own unlocked
@@ -3966,22 +4396,29 @@ const ProtonAccounts = (() => {
       // An error here means we do not KNOW, and guessing "external" would
       // silently strip end-to-end encryption from a Proton-to-Proton message.
       // Refuse to send instead; the caller cleans up the draft.
-      let recipientKeys;
+      let mailKeys;
       try {
+        // Not from the browser cache, which may hold an answer up to an hour
+        // old: a recipient's key reset or new Proton address must count now
+        // (see _rawRequest).
         const keyResult = await request(accountId, 'GET', 'core/v4/keys', {
-          params: { Email: recipient.Address },
+          params: { Email: recipient.Address }, cache: 'no-cache',
         });
-        recipientKeys = keyResult.Keys || [];
+        mailKeys = _mailEncryptionKeys(keyResult);
       } catch (err) {
         const e = new Error('RECIPIENT_KEYS_UNAVAILABLE');
         e.cause = err;
         throw e;
       }
+      // A Proton address whose mail keys are all obsolete: Proton refuses to
+      // send to it, and clear text to a Proton user would be a silent downgrade.
+      if (mailKeys.disabled) throw new Error('RECIPIENT_ADDRESS_DISABLED');
 
-      const publicKeys = recipientKeys.filter(k => k && k.PublicKey);
+      const publicKeys = mailKeys.keys;
 
       if (publicKeys.length === 0) {
-        // Genuinely external: the lookup succeeded and returned no key.
+        // External: the lookup succeeded and Proton said so, an outside
+        // address or one with end-to-end encryption off for mail.
         if (eoPassword) {
           const s = await _getEoShared();
           eoAddresses[recipient.Address] = {
@@ -4433,9 +4870,6 @@ const ProtonAccounts = (() => {
     return result.Event || null;
   }
 
-  /** Get attendee statuses for a calendar event (live from API). */
-  /** Decrypt attendee emails from the calendar event's encrypted AttendeesEvents.
-   *  Returns a map of Token → email. */
   /** Get decrypted calendar private keys by bootstrapping the calendar.
    *  Chain: user address key → decrypt member passphrase → import calendar private key */
   async function _getCalendarKeys(accountId, calendarId) {
@@ -4495,7 +4929,6 @@ const ProtonAccounts = (() => {
     }
   }
 
-  /** Decrypt attendee emails from the calendar event's encrypted AttendeesEvents. */
   /**
    * Extract a Proton attendee-token → email map from a decrypted attendee
    * VCALENDAR.
@@ -4519,6 +4952,8 @@ const ProtonAccounts = (() => {
     return map;
   }
 
+  /** Decrypt attendee emails from the calendar event's encrypted AttendeesEvents.
+   *  Returns a map of Token → email. */
   async function _decryptAttendeeEmails(accountId, full) {
     const account = getAccount(accountId);
     if (!account || !account.keysUnlocked || account.decryptedKeys.length === 0) return {};
@@ -5372,11 +5807,14 @@ const ProtonAccounts = (() => {
     getFIDO2Options,
     submitFIDO2,
     hasPendingMailboxPassword: () => !!_pendingMailboxPwd,
-    cancelPendingAuth: () => {
-      _pending2FA = null;
-      _pendingMailboxPwd = null;
-    },
+    pendingMailboxPasswordWasWrong,
+    cancelPendingAuth,
     submitMailboxPassword,
+    submitHumanVerification,
+    dropPendingVerification,
+    hasPendingVerification: () => !!_pendingVerification,
+    heldVerificationChallenge,
+    endOrphanedHalfSessions,
     sendReply,
     forwardMessage,
     markAsUnread,
@@ -5388,6 +5826,7 @@ const ProtonAccounts = (() => {
     unlabelMessages,
     getUser,
     getAddresses,
+    getAddressEmailById,
     getLabels,
     getFolders,
     moveToFolder,
@@ -5502,16 +5941,14 @@ const ProtonAccounts = (() => {
       const created = await ProtonCalendarAPI.createEvent(accountId, calendarId, memberId, payload);
       return { success: true, event: created };
     },
-    // --- Exposed for the calendar-add modules ---
-    // request() is already exported above; the helper below completes the set:
-    // getCalendarKeys(): decrypted calendar private keys, the primary first
-    // (wrap session keys to calKeys[0].toPublic()).
-    // (getSigningKey() was removed: it returned decryptedKeys[0], an arbitrary
+    // (getCalendarKeys() was removed: nothing called it, and it answered an
+    // empty list while the keys were still locked instead of waiting. Every
+    // caller inside uses _getCalendarKeys after ensureKeysUnlocked.
+    // getSigningKey() was removed: it returned decryptedKeys[0], an arbitrary
     // key that was not even address-scoped, and had no callers. The calendar
     // path resolves its own signing key from addressKeyMap just above.
     // getCalendarPublicKey() was removed too: it read Keys[].PublicKey from
     // the bootstrap, which carries private keys only (measured 2026-11-09),
     // and had no callers.)
-    getCalendarKeys: _getCalendarKeys,
   };
 })();

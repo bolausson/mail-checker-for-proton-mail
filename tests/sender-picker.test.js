@@ -340,4 +340,35 @@ describe('around the sender choice', () => {
     expect(_sendErrorMessage('SENDER_NOT_OWNED')).toBe(I18N.t('senderNotOwned'));
     expect(I18N.t('senderNotOwned')).not.toBe('senderNotOwned');
   });
+
+  it('says so when a recipient is a disabled Proton address, as Proton refuses it', () => {
+    const I18N = new Function('window', 'self', readFileSync(join(ROOT, 'lib', 'i18n.js'), 'utf-8')
+      + '; return window.ProtonI18n || self.ProtonI18n || ProtonI18n;')({}, {});
+    const { _sendErrorMessage } = build({ ProtonI18n: I18N }, ['_sendErrorMessage']);
+    expect(_sendErrorMessage('RECIPIENT_ADDRESS_DISABLED')).toBe(I18N.t('recipientAddressDisabled'));
+    expect(I18N.t('recipientAddressDisabled')).not.toBe('recipientAddressDisabled');
+  });
+
+  // Answering an invitation sends to its organizer: the same codes, our text,
+  // never the raw code in the toast.
+  it('an invitation answer that was not sent says why in words, never the code', () => {
+    const I18N = new Function('window', 'self', readFileSync(join(ROOT, 'lib', 'i18n.js'), 'utf-8')
+      + '; return window.ProtonI18n || self.ProtonI18n || ProtonI18n;')({}, {});
+    const CAL = readFileSync(join(ROOT, 'popup', 'calendar-utils.js'), 'utf-8');
+    const at = CAL.indexOf('  function _rsvpErrorText(code) {');
+    const text = new Function('ProtonI18n', CAL.slice(at, CAL.indexOf('\n  }\n', at) + 4) + '\nreturn _rsvpErrorText;')(I18N);
+    expect(text('RECIPIENT_ADDRESS_DISABLED')).toBe(I18N.t('rsvpOrganizerDisabled'));
+    expect(I18N.t('rsvpOrganizerDisabled')).not.toBe('rsvpOrganizerDisabled');
+    for (const code of ['RECIPIENT_KEYS_UNAVAILABLE', 'RECIPIENT_KEYS_UNREADABLE']) {
+      expect(text(code)).toBe(I18N.t('rsvpFailed') + ': ' + I18N.t('recipientKeysUnavailable'));
+    }
+    // Proton rejecting each send, and Pro ended while the popup was open: the
+    // texts the rest of the popup shows for them.
+    expect(text('SEND_TEMPORARILY_REJECTED')).toBe(I18N.t('sendTemporarilyRejected'));
+    expect(text('PREMIUM_REQUIRED')).toBe(I18N.t('upgradeRequired'));
+    expect(I18N.t('sendTemporarilyRejected')).not.toBe('sendTemporarilyRejected');
+    expect(I18N.t('upgradeRequired')).not.toBe('upgradeRequired');
+    expect(text('Something else')).toBe(I18N.t('rsvpFailed') + ': Something else');
+    expect(CAL).toContain('showToast(_rsvpErrorText(e && e.message));');
+  });
 });

@@ -35,7 +35,7 @@ const ACCOUNT = 'acct-7';
 const OTHER_ACCOUNT = 'acct-8';
 const REWRITE_ACTIONS = ['proofread', 'formal', 'friendly', 'expand', 'shorten'];
 const ERROR_CODES = ['NO_ENTITLEMENT', 'SETUP_REQUIRED', 'DEVICE_MODE', 'OFF', 'APP_VERSION', 'TIMEOUT',
-  'RATE_LIMITED', 'HARMFUL', 'REJECTED', 'TOO_LONG', 'ABORTED', 'GENERATION_FAIL'];
+  'RATE_LIMITED', 'HARMFUL', 'REJECTED', 'TOO_LONG', 'ANSWER_TOO_LONG', 'ABORTED', 'GENERATION_FAIL'];
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const FENCE = '```';
@@ -1216,12 +1216,12 @@ describe('stream assembly', () => {
       expect(out).toMatchObject({ text: 'Dear ', failure: 'HARMFUL', finishReason: 'content_filter' });
     });
 
-    it('refuses an answer that the model broke off at its length limit', async () => {
+    it('refuses an answer that the model broke off at its length limit, and says it was too long', async () => {
       const heard = [];
       const out = await assemble([delta('Hello team, the meeting is'), finish('length'), DONE],
         null, { onFailure: (code) => heard.push(code) });
-      expect(out).toMatchObject({ failure: 'GENERATION_FAIL', finishReason: 'length' });
-      expect(heard).toEqual(['GENERATION_FAIL']);
+      expect(out).toMatchObject({ failure: 'ANSWER_TOO_LONG', finishReason: 'length' });
+      expect(heard).toEqual(['ANSWER_TOO_LONG']);
     });
 
     it('notes the finish reason as a word the log may show', async () => {
@@ -1393,7 +1393,7 @@ describe('stream assembly', () => {
       const fits = await assemble(Array(max / 4096).fill(piece));
       expect(fits).toMatchObject({ failure: null });
       expect(fits.text.length).toBe(max);
-      expect((await assemble(Array(max / 4096 + 1).fill(piece))).failure).toBe('GENERATION_FAIL');
+      expect((await assemble(Array(max / 4096 + 1).fill(piece))).failure).toBe('ANSWER_TOO_LONG');
     });
 
     it('takes a long line in many small pieces in linear time', async () => {
@@ -1415,10 +1415,10 @@ describe('stream assembly', () => {
       expect(await run({ action: 'expand', text: 'numbers are fine' })).toStrictEqual({ ok: false, error: 'HARMFUL' });
     });
 
-    it('never hands back a rewrite cut off at the length limit', async () => {
+    it('never hands back a rewrite cut off at the length limit, and says the answer was too long', async () => {
       stubAccounts({ chunks: [sealedToken('First paragraph about the budget.\n\nSecond par'), finish('length'), DONE] });
       const draft = 'first paragraph about the budget.\n\nsecond paragraph.\n\nthird paragraph.';
-      expect(await run({ action: 'proofread', text: draft })).toStrictEqual({ ok: false, error: 'GENERATION_FAIL' });
+      expect(await run({ action: 'proofread', text: draft })).toStrictEqual({ ok: false, error: 'ANSWER_TOO_LONG' });
     });
 
     it.each([
@@ -1502,7 +1502,7 @@ describe('stream assembly', () => {
           await opts.onText(piece);
         }
       });
-      expect(await run({ action: 'expand', text: 'A draft.' })).toStrictEqual({ ok: false, error: 'GENERATION_FAIL' });
+      expect(await run({ action: 'expand', text: 'A draft.' })).toStrictEqual({ ok: false, error: 'ANSWER_TOO_LONG' });
       expect(signal.aborted).toBe(true);
       expect(sent).toBeLessThan(20);
     });
@@ -1519,6 +1519,133 @@ describe('time limits and early stops', () => {
   it("keeps the silence allowed above the 60 seconds Proton's own client waits for a queued request", () => {
     expect(AI._constants.STREAM_IDLE_MS).toBeGreaterThan(60 * 1000);
     expect(AI._constants.STREAM_DEADLINE_MS).toBeGreaterThan(AI._constants.STREAM_IDLE_MS);
+  });
+
+  it('a recheck that never answers ends the run with the generic failure at the limit, and the next run asks again', async () => {
+    AI._setTimeLimits({ recheckMs: 60 });
+    let stalled = true;
+    const stub = stubAccounts({ settings: () => (stalled ? never() : flag(2)) });
+    const started = Date.now();
+    expect(await run({ action: 'proofread', text: 'A draft.' })).toStrictEqual({ ok: false, error: 'GENERATION_FAIL' });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(stub.streamRequest).not.toHaveBeenCalled();
+    stalled = false;
+    expect((await run({ action: 'proofread', text: 'A draft.' })).ok).toBe(true);
+  });
+
+  it("the run's abort ends the wait for a stuck recheck at once", async () => {
+    AI._setTimeLimits({ recheckMs: 60000 });
+    stubAccounts({ settings: () => never() });
+    const controller = new AbortController();
+    const pending = AI.runAction({ accountId: ACCOUNT, action: 'proofread', text: 'A draft.', signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 20));
+    controller.abort();
+    expect(await pending).toStrictEqual({ ok: false, error: 'ABORTED' });
+  });
+
+  it("a stuck recheck's late answer is not cached over a newer one", async () => {
+    AI._setTimeLimits({ recheckMs: 60 });
+    let release;
+    let probes = 0;
+    stubAccounts({ settings: () => (++probes === 1 ? new Promise((r) => { release = r; }) : flag(1)) });
+    expect(await run({ action: 'proofread', text: 'A draft.' })).toStrictEqual({ ok: false, error: 'GENERATION_FAIL' });
+    expect((await AI.getCapability(ACCOUNT)).reason).toBe('off'); // a newer probe: the user switched it off
+    release(flag(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect((await AI.getCapability(ACCOUNT)).reason).toBe('off');
+  });
+
+  it('a stalled run says so in the debug log, with the limit and nothing else', async () => {
+    AI._setTimeLimits({ recheckMs: 60 });
+    const lines = [];
+    globalThis.debugLog = (...args) => lines.push(args.join(' '));
+    stubAccounts({ settings: () => never() });
+    expect(await run({ action: 'proofread', text: 'A draft.' })).toStrictEqual({ ok: false, error: 'GENERATION_FAIL' });
+    expect(lines.some((l) => /capability recheck stalled after 60 ms/.test(l))).toBe(true);
+  });
+
+  it("a stall lets go of its own stuck probe only: a newer forced probe's answer is still cached", async () => {
+    AI._setTimeLimits({ recheckMs: 60 });
+    let releaseSecond;
+    let probes = 0;
+    stubAccounts({
+      settings: () => {
+        probes++;
+        if (probes === 1) return never();
+        if (probes === 2) return new Promise((r) => { releaseSecond = r; });
+        return flag(2);
+      },
+    });
+    const running = AI.runAction({ accountId: ACCOUNT, action: 'proofread', text: 'A draft.' });
+    await new Promise((r) => setTimeout(r, 10));
+    // A click on a locked trigger forces a second probe while the run waits.
+    AI._setTimeLimits({ recheckMs: 5000 });
+    const forced = AI.getCapability(ACCOUNT, { force: true });
+    AI._setTimeLimits({ recheckMs: 60 });
+    expect(await running).toStrictEqual({ ok: false, error: 'GENERATION_FAIL' });
+    releaseSecond(flag(2));
+    expect((await forced).available).toBe(true);
+    expect((await AI.getCapability(ACCOUNT)).available).toBe(true);
+    expect(probes).toBe(2);
+  });
+
+  it('a forced check (a locked trigger) that never answers gives up at the limit with error, and is asked afresh next time', async () => {
+    AI._setTimeLimits({ recheckMs: 60 });
+    const lines = [];
+    globalThis.debugLog = (...args) => lines.push(args.join(' '));
+    let probes = 0;
+    stubAccounts({ settings: () => (++probes === 1 ? never() : flag(2)) });
+    const started = Date.now();
+    const out = await AI.getCapability(ACCOUNT, { force: true });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(out).toMatchObject({ available: false, reason: 'error' });
+    expect(lines.some((l) => /forced recheck stalled after 60 ms/.test(l))).toBe(true);
+    // The stuck probe was let go: the next caller starts a new one.
+    expect((await AI.getCapability(ACCOUNT)).available).toBe(true);
+    expect(probes).toBe(2);
+  });
+
+  it("a stalled forced check lets go of its own stuck probe only: a newer forced probe's answer is still cached", async () => {
+    // Two forced checks overlap (a locked trigger clicked in the toolbar
+    // popup and in a popped-out window): the first one's probe never answers.
+    AI._setTimeLimits({ recheckMs: 60 });
+    let releaseSecond;
+    let probes = 0;
+    stubAccounts({
+      settings: () => {
+        probes++;
+        if (probes === 1) return never();
+        if (probes === 2) return new Promise((r) => { releaseSecond = r; });
+        return flag(2);
+      },
+    });
+    const first = AI.getCapability(ACCOUNT, { force: true });
+    await new Promise((r) => setTimeout(r, 10));
+    AI._setTimeLimits({ recheckMs: 5000 });
+    const second = AI.getCapability(ACCOUNT, { force: true });
+    AI._setTimeLimits({ recheckMs: 60 });
+    expect(await first).toMatchObject({ available: false, reason: 'error' });
+    // A caller arriving now (a popup opening) still shares the newer probe:
+    // the stalled check let go of its own probe only.
+    const third = AI.getCapability(ACCOUNT);
+    releaseSecond(flag(2));
+    expect((await second).available).toBe(true);
+    expect((await third).available).toBe(true);
+    // The second probe's answer was kept: no third probe.
+    expect((await AI.getCapability(ACCOUNT)).available).toBe(true);
+    expect(probes).toBe(2);
+  });
+
+  it("a stuck forced check's late answer is not cached over a newer one", async () => {
+    AI._setTimeLimits({ recheckMs: 60 });
+    let release;
+    let probes = 0;
+    stubAccounts({ settings: () => (++probes === 1 ? new Promise((r) => { release = r; }) : flag(1)) });
+    expect((await AI.getCapability(ACCOUNT, { force: true })).reason).toBe('error');
+    expect((await AI.getCapability(ACCOUNT)).reason).toBe('off');
+    release(flag(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect((await AI.getCapability(ACCOUNT)).reason).toBe('off');
   });
 
   it('gives up with TIMEOUT when the stream goes quiet, even if the transport ignores the abort', async () => {
@@ -2210,6 +2337,21 @@ describe('error mapping', () => {
       const [first, second] = stub.streamRequest.mock.calls.map((c) => c[3].data.lumo);
       expect(second.request_id).not.toBe(first.request_id);
       expect(second.request_key).not.toBe(first.request_key);
+    });
+
+    // Code 2028 says the account's usage allowance is spent: Proton's Lumo
+    // app marks it not retryable, and the owner confirmed no automatic retry
+    // for it (MC-020). A second call would get the answer, so a retry cannot hide.
+    it.each([
+      ['in the error code, no Retry-After', () => apiError(429, 2028, { body: { Code: 2028 } })],
+      ['in the error code, a short Retry-After', () => apiError(429, 2028, { retryAfterSec: 2, body: { Code: 2028 } })],
+      ['in the body only', () => apiError(429, undefined, { body: { Code: 2028, Error: 'Limit reached' } })],
+    ])('never retries a 429 that carries code 2028 (%s)', async (_, makeError) => {
+      const stub = failThenAnswer(makeError());
+      const out = await run({ action: 'proofread', text: 'hello team' });
+      expect(out.ok).toBe(false);
+      expect(out.error).toBe('RATE_LIMITED');
+      expect(stub.streamRequest).toHaveBeenCalledTimes(1);
     });
 
     it('waits for the Retry-After before trying again', async () => {

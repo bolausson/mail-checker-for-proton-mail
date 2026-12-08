@@ -294,7 +294,7 @@ describe('the list covers every locked control and nothing else', () => {
 
   it('every page that reads settings loads the list', () => {
     expect(JSON.parse(read('manifest.json')).background.scripts).toContain('lib/pro-settings.js');
-    for (const page of ['popup/popup.html', 'options/options.html', 'captcha/captcha.html']) {
+    for (const page of ['popup/popup.html', 'options/options.html']) {
       const html = read(page);
       const lib = html.indexOf('../lib/pro-settings.js');
       expect(lib, page).toBeGreaterThan(-1);
@@ -783,34 +783,6 @@ describe('the list row\'s overflow menu', () => {
     const primary = [...r.li.querySelectorAll(':scope .msg-actions > .action-btn')].map((b) => b.className);
     expect(primary.some((c) => c.includes('action-star'))).toBe(false);
     expect(primary.some((c) => c.includes('action-read'))).toBe(true);
-  });
-});
-
-describe('the CAPTCHA page follows the system without Premium', () => {
-  const CAPTCHA = read('captcha/captcha.js');
-  const CAPTCHA_HTML = read('captcha/captcha.html');
-
-  async function page(premium, reply = async (m) => (m.type === 'GET_PREMIUM_STATUS' ? { premium } : undefined)) {
-    document.body.innerHTML = CAPTCHA_HTML.slice(CAPTCHA_HTML.indexOf('<body>') + 6, CAPTCHA_HTML.indexOf('<script'));
-    document.body.removeAttribute('data-color-scheme');
-    window.matchMedia = () => ({ matches: false, addEventListener() {} });
-    window.history.replaceState(null, '', '?token=hv-token');
-    const browser = {
-      storage: { local: { get: async () => ({ settings: { colorScheme: 'dark' } }) } },
-      runtime: { sendMessage: reply },
-    };
-    new Function('browser', 'ProtonI18n', 'ProtonProSettings', CAPTCHA)(browser, undefined, ProtonProSettings);
-    await settle();
-    window.history.replaceState(null, '', window.location.pathname);
-    return document.body.getAttribute('data-color-scheme');
-  }
-
-  it('free: light, as the system is', async () => { expect(await page(false)).toBe('light'); });
-  it('Premium: the chosen dark', async () => { expect(await page(true)).toBe('dark'); });
-
-  it('the verification never waits for the background\'s answer', async () => {
-    await page(false, () => new Promise(() => {}));
-    expect(document.getElementById('captcha-iframe').getAttribute('src')).toContain('token=hv-token');
   });
 });
 

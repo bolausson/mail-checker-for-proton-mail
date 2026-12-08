@@ -22,16 +22,20 @@
  *     per request that waited on it. Otherwise the counts in the log no
  *     longer match what happened.
  *  6. The unread tooltip on the toolbar button is translated.
- *  7. A sender key lookup that failed is not cached. An empty key set pinned
+ *  7. A sender key lookup that failed is not cached: an empty key set pinned
  *     after one network error would turn off attachment signature checks for
- *     that sender for the life of the worker (days on a Firefox event page).
+ *     that sender until the entry ran out. An answer is kept for 5 minutes
+ *     (SENDER_KEY_CACHE_MS, the default of Proton's verificationPreferences.ts;
+ *     Proton Mail itself looks a sender up afresh at each open), and a
+ *     negative age counts as expired (MC-006).
+ *  8. The dead getCalendarKeys export is gone (MC-039).
  *
  * The functions are lifted out of the real sources and run with injected
  * dependencies (same pattern as cold-start-keys.test.js); the sign-in runs
  * against the real poller and the tooltip against the real i18n table.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
@@ -533,6 +537,7 @@ describe('looking up a sender\'s public keys', () => {
     world = { offline: false, lookups: [], keys: { [SENDER]: [{ PublicKey: ARMORED }] } };
     const body = 'const _senderKeyCache = new Map();\n' +
       ACCOUNTS.match(/const SENDER_KEY_CACHE_MAX = \d+;/)[0] + '\n' +
+      ACCOUNTS.match(/const SENDER_KEY_CACHE_MS = [^;]+;/)[0] + '\n' +
       lift(ACCOUNTS, '_getSenderPublicKeys') + '\nreturn _getSenderPublicKeys;';
     getSenderKeys = new Function('request', 'openpgp', 'debugLog', body)(
       async (accountId, method, path, opts) => {
@@ -554,6 +559,36 @@ describe('looking up a sender\'s public keys', () => {
     expect(world.lookups).toEqual([SENDER, SENDER]);
   });
 
+  it('asks again once an answer is five minutes old, so a sender\'s new key is seen (the verificationPreferences.ts default)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.parse('2026-12-05T12:00:00Z'));
+      expect(await getSenderKeys('acc1', SENDER)).toHaveLength(1);
+      vi.setSystemTime(Date.parse('2026-12-05T12:04:59Z'));
+      await getSenderKeys('acc1', SENDER);
+      expect(world.lookups).toEqual([SENDER]);
+      world.keys[SENDER] = [{ PublicKey: ARMORED }, { PublicKey: ARMORED + 'new' }];
+      vi.setSystemTime(Date.parse('2026-12-05T12:05:00Z'));
+      expect(await getSenderKeys('acc1', SENDER)).toHaveLength(2);
+      expect(world.lookups).toEqual([SENDER, SENDER]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a clock set back does not keep an answer fresh', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.parse('2026-12-05T12:00:00Z'));
+      await getSenderKeys('acc1', SENDER);
+      vi.setSystemTime(Date.parse('2026-12-05T11:59:00Z'));
+      await getSenderKeys('acc1', SENDER);
+      expect(world.lookups).toEqual([SENDER, SENDER]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps an answered lookup, an empty one included, without asking again', async () => {
     // No keys is a genuine answer for an external sender: the common case.
     const external = 'news@example.net';
@@ -562,5 +597,22 @@ describe('looking up a sender\'s public keys', () => {
     expect(await getSenderKeys('acc1', SENDER)).toHaveLength(1);
     expect(await getSenderKeys('acc1', SENDER.toUpperCase())).toHaveLength(1);
     expect(world.lookups).toEqual([external, SENDER]);
+  });
+});
+
+describe('the calendar keys', () => {
+  it('are not exported: the export had no caller and answered an empty list while the keys were locked', () => {
+    const api = ACCOUNTS.slice(ACCOUNTS.lastIndexOf('\n  return {'));
+    expect(api).not.toMatch(/^\s*getCalendarKeys\s*[:,]/m);
+  });
+
+  it('each helper has its own doc comment, no orphan above it', () => {
+    for (const name of ['_getCalendarKeys', '_attendeeTokenEmailMap', '_decryptAttendeeEmails']) {
+      const at = ACCOUNTS.search(new RegExp('\\n  (async )?function ' + name + '\\('));
+      const before = ACCOUNTS.slice(Math.max(0, at - 1200), at);
+      const lastCode = Math.max(before.lastIndexOf('\n  }\n'), before.lastIndexOf(';\n'));
+      const comments = before.slice(lastCode).match(/\/\*\*/g) || [];
+      expect(comments.length, name).toBe(1);
+    }
   });
 });

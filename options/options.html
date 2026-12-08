@@ -18,7 +18,9 @@
 </head>
 <body>
   <div class="options-container">
-    <h1 data-i18n="settingsTitle">Proton Mail Checker Settings</h1>
+    <h1 data-i18n="settingsTitle">Mail Checker for Proton Mail Settings</h1>
+    <!-- Part of the name, as in the popup header: English like the name. -->
+    <p class="app-unofficial">(unofficial)</p>
 
     <!-- Premium banner: shown when the user is NOT premium.
          Clicking the text area opens the public pricing page; Start Trial and
@@ -53,7 +55,7 @@
         <div class="option-row">
           <!-- No maxlength: text longer than ProtonLicenseEntry.MAX_CHARS is
                answered as too long, not cut short without a word. -->
-          <input type="text" id="license-key-input" placeholder="sub_… or txn_…" spellcheck="false" autocomplete="off">
+          <input type="text" id="license-key-input" placeholder="sub_… or txn_…" data-i18n-placeholder="licenseKeyPlaceholder" spellcheck="false" autocomplete="off">
           <button id="btn-activate-license" class="btn-primary" data-i18n="activateLicense">Activate</button>
         </div>
         <div class="option-hint" data-i18n="licenseKeyHint">Paste your subscription ID (<code>sub_…</code>), or a transaction ID (<code>txn_…</code>) from your invoice. We'll look up the subscription for you.</div>
@@ -434,7 +436,7 @@
 
       <div class="option-group">
         <label for="custom-css" data-i18n="customCSS">Custom CSS</label>
-        <textarea id="custom-css" class="custom-css-input" rows="4" spellcheck="false" placeholder="/* Override any style */"></textarea>
+        <textarea id="custom-css" class="custom-css-input" rows="4" spellcheck="false" placeholder="/* Override any style */" data-i18n-placeholder="customCssPlaceholder"></textarea>
         <div class="option-row option-row-spaced">
           <button id="btn-download-css" class="btn-action" data-i18n="downloadCurrentCSS">Download current CSS</button>
         </div>
@@ -671,9 +673,9 @@
       <div class="option-group">
         <label for="code-pattern-name" data-i18n="addPattern">Add a new pattern</label>
         <div class="pattern-add">
-          <input type="text" id="code-pattern-name" placeholder="Name (e.g. Bank OTP)" maxlength="40">
+          <input type="text" id="code-pattern-name" placeholder="Name (e.g. Bank OTP)" data-i18n-placeholder="codePatternNamePlaceholder" maxlength="40">
           <input type="text" id="code-pattern-regex" class="mono"
-                 placeholder="Regex with one capture group, e.g. code\s*(\d{6})">
+                 placeholder="Regex, e.g. code\s*(\d{6})" data-i18n-placeholder="codePatternRegexPlaceholder">
           <div class="pattern-add-row">
             <span class="option-hint pattern-add-hint" data-i18n="patternAddHint">Tip: wrap the digits in <code>( )</code></span>
             <button type="button" class="btn-primary" id="code-pattern-add-btn" data-i18n="addPatternBtn">+ Add</button>

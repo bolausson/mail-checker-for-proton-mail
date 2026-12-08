@@ -5,8 +5,9 @@
  * message, its body and the account's own addresses are in, as Proton's own
  * message header does. Also here: the list of the last message (or account)
  * never filters the next one, a late answer for a message already left does
- * not land on the open one, and a refused or failed list still drops the
- * account's own address.
+ * not land on the open one, a refused or failed list still drops the
+ * account's own address, the address a mail was delivered to is dropped also
+ * when it cannot send, and own addresses compare in Proton's canonical form.
  *
  * The real popup.js functions are lifted by name and run with stubs (the
  * house style of tests/sender-picker.test.js); the sender picker is the real
@@ -113,7 +114,10 @@ function build(answers, overrides = {}) {
     composePanel: Object.assign(el(), { className: 'hidden' }), _leftReply: noop, _linkWindowDone: noop,
     btnReplyMode: btns.reply, btnReplyAllMode: btns.replyAll, btnForwardMode: btns.forward,
     browser: {
-      runtime: { sendMessage: (m) => { sent.push(m.type + ':' + (m.messageId || m.accountId)); return answers[m.type](m); } },
+      runtime: { sendMessage: (m) => {
+        sent.push(m.type + ':' + (m.messageId || m.accountId) + (m.addressId ? '/' + m.addressId : ''));
+        return answers[m.type](m);
+      } },
       tabs: { create: noop },
     },
     ...overrides,
@@ -122,10 +126,10 @@ function build(answers, overrides = {}) {
     '_wantReplyFrom', '_applyReplyFromWant', 'displayDecryptedBody', '_setReplyActionsEnabled'];
   const src = "let _selectedMsg = null, _readWhileOpenId = null, _externalContentLoaded = false, _replyMode = 'reply', "
     + "_replyEditorOpen = false, _replyBaseline = '', _replyRecipientsBaseline = '', _rawPreviewBody = null, _previewMode = 'html', "
-    + "_replyAddresses = [], _replyFromWant = '', _inlineImages = new Map(), _openSeq = 0;\n"
+    + "_replyAddresses = [], _replyDeliveredTo = '', _replyFromWant = '', _inlineImages = new Map(), _openSeq = 0;\n"
     + 'const { ' + Object.keys(env).join(', ') + ' } = __env;\n'
     + names.map(lift).join('\n\n')
-    + '\nreturn { ' + names.join(', ') + ', state: () => ({ _selectedMsg, _replyAddresses, _rawPreviewBody }),'
+    + '\nreturn { ' + names.join(', ') + ', state: () => ({ _selectedMsg, _replyAddresses, _replyDeliveredTo, _rawPreviewBody }),'
     + ' closePreview: () => { _selectedMsg = null; },'
     + ' replyAll: () => { _replyMode = "replyAll"; _prefillReplyRecipients(); } };';
   const api = new Function('__env', src)(env);
@@ -344,6 +348,126 @@ describe('Reply, Reply all and Forward wait until the message can be answered', 
     s.replyAll();
     expect(to(s)).toEqual(['kim@example.net']);
     expect(cc(s)).toEqual(['lee@example.net']);
+  });
+
+  // Delivered to an own address that cannot send (a free plan's pm.me address
+  // in real life), so the loaded list does not have it: the reply asks the
+  // background for it by the message's AddressID, as Proton removes it.
+  const FREE = { ...M1, AddressID: 'a3', ToList: [{ Name: '', Address: 'robin.free@example.net' },
+    { Name: '', Address: 'Robin.Free+club@example.net' }, { Name: 'Lou', Address: 'lou@example.net' }] };
+  const freeEmail = async (m) => ({ email: m.addressId === 'a3' ? 'robin.free@example.net' : '' });
+
+  it('reply-all leaves out the address the mail was delivered to, and its +alias, also one that cannot send', async () => {
+    const s = build({ GET_MESSAGE: async () => ({ message: full(FREE, '<p>hi</p>') }),
+      GET_ADDRESSES: async () => ADDR_A, GET_ADDRESS_EMAIL: freeEmail });
+    await s.openPreview({ ...FREE });
+    await flush();
+    expect(s.sent).toContain('GET_ADDRESS_EMAIL:acc-a/a3');
+    expect(s.state()._replyAddresses.map((a) => a.Email)).not.toContain('robin.free@example.net');
+    expect(s._isOwnAddress('robin.free@example.net')).toBe(true);
+    s.replyAll();
+    expect(to(s)).toEqual(['kim@example.net', 'lou@example.net']);
+    expect(cc(s)).toEqual(['lee@example.net']);
+  });
+
+  it('the buttons wait for that address, the preview does not', async () => {
+    const lookup = deferred();
+    const s = build({ GET_MESSAGE: async () => ({ message: full(FREE, '<p>hi</p>') }),
+      GET_ADDRESSES: async () => ADDR_A, GET_ADDRESS_EMAIL: () => lookup.p });
+    await s.openPreview({ ...FREE });
+    await flush();
+    expect(s.state()._rawPreviewBody).toBe('<p>hi</p>');
+    expect(disabled(s)).toEqual(ALL_DISABLED);
+    lookup.resolve({ email: 'robin.free@example.net' });
+    await flush();
+    expect(disabled(s)).toEqual(ALL_ENABLED);
+    expect(s._isOwnAddress('robin.free@example.net')).toBe(true);
+  });
+
+  it.each([
+    ['refused', () => Promise.resolve({ error: 'PREMIUM_REQUIRED', feature: 'GET_ADDRESS_EMAIL' })],
+    ['failed', () => Promise.reject(new Error('NetworkError'))],
+  ])('a %s lookup still brings the buttons back, and reply-all leaves out the listed addresses', async (_, answer) => {
+    const s = build({ GET_MESSAGE: async () => ({ message: full(FREE, '<p>hi</p>') }),
+      GET_ADDRESSES: async () => ADDR_A, GET_ADDRESS_EMAIL: answer });
+    await s.openPreview({ ...FREE });
+    await flush();
+    expect(disabled(s)).toEqual(ALL_ENABLED);
+    expect(s.env.replyFromRow.classList.contains('hidden')).toBe(false);
+    expect(s.state()._replyDeliveredTo).toBe('');
+    s.replyAll();
+    expect(to(s)).toEqual(['kim@example.net', 'robin.free@example.net', 'robin.free+club@example.net', 'lou@example.net']);
+  });
+
+  it('the lookup of a message just left does not land on the next one', async () => {
+    const lookup = deferred();
+    const s = build({
+      GET_MESSAGE: async (m) => ({ message: full(m.messageId === 'm1' ? FREE : M2, '<p>' + m.messageId + '</p>') }),
+      GET_ADDRESSES: (m) => Promise.resolve(m.accountId === 'acc-a' ? ADDR_A : ADDR_B),
+      GET_ADDRESS_EMAIL: () => lookup.p,
+    });
+    await s.openPreview({ ...FREE });
+    await flush();
+    await s.openPreview({ ...M2 });
+    await flush();
+    lookup.resolve({ email: 'robin.free@example.net' });
+    await flush();
+    expect(s.state()._selectedMsg.ID).toBe('m2');
+    expect(s.state()._replyDeliveredTo).toBe('');
+    expect(s._isOwnAddress('robin.free@example.net')).toBe(false);
+  });
+
+  it('the next message does not inherit it: there that address is just a recipient', async () => {
+    const M = { ...M2, ToList: [...M2.ToList, { Name: '', Address: 'robin.free@example.net' }] };
+    const s = build({
+      GET_MESSAGE: async (m) => ({ message: full(m.messageId === 'm1' ? FREE : M, '<p>' + m.messageId + '</p>') }),
+      GET_ADDRESSES: (m) => Promise.resolve(m.accountId === 'acc-a' ? ADDR_A : ADDR_B),
+      GET_ADDRESS_EMAIL: freeEmail,
+    });
+    await s.openPreview({ ...FREE });
+    await flush();
+    expect(s.state()._replyDeliveredTo).toBe('robin.free@example.net');
+    await s.openPreview({ ...M });
+    await flush();
+    expect(s.state()._replyDeliveredTo).toBe('');
+    s.replyAll();
+    expect(to(s)).toEqual(['kim@example.net', 'robin@example.com', 'robin.free@example.net']);
+  });
+
+  it('an address outside the list that the mail was not delivered to stays (a disabled one can be a colleague\'s)', async () => {
+    const M = { ...M1, CCList: [{ Name: 'Lee', Address: 'lee@example.net' }, { Name: '', Address: 'robin.old@example.org' }] };
+    const s = build({ GET_MESSAGE: async () => ({ message: full(M, '<p>hi</p>') }), GET_ADDRESSES: async () => ADDR_A });
+    await s.openPreview({ ...M });
+    await flush();
+    // Delivered to a1, which the list has: nothing more to ask.
+    expect(s.sent.filter((x) => x.startsWith('GET_ADDRESS_EMAIL'))).toEqual([]);
+    s.replyAll();
+    expect(to(s)).toEqual(['kim@example.net']);
+    expect(cc(s)).toEqual(['lee@example.net', 'robin.old@example.org']);
+  });
+
+  it('on Proton\'s own domains an own address is left out in any spelling Proton reads as it, as Proton\'s reply-all does', async () => {
+    const ADDR_P = [{ ID: 'p1', Email: 'firstlast@proton.me', DisplayName: 'Robin', Order: 1, CanAlias: true }];
+    const M = { ...M1, AddressID: 'p2',
+      ToList: [{ Name: '', Address: 'First.Last@proton.me' }, { Name: '', Address: 'first_last+news@pm.me' },
+        { Name: 'Lou', Address: 'lou@example.net' }],
+      CCList: [{ Name: '', Address: 'f.i.r.s.t-l.a.s.t@pm.me' }, { Name: 'Lee', Address: 'lee@example.net' }] };
+    const s = build({ GET_MESSAGE: async () => ({ message: full(M, '<p>hi</p>') }), GET_ADDRESSES: async () => ADDR_P,
+      GET_ADDRESS_EMAIL: async () => ({ email: 'firstlast@pm.me' }) });
+    await s.openPreview({ ...M });
+    await flush();
+    s.replyAll();
+    expect(to(s)).toEqual(['kim@example.net', 'lou@example.net']);
+    expect(cc(s)).toEqual(['lee@example.net']);
+  });
+
+  it('on any other domain a dotted spelling of an own address stays: there it can be someone else', async () => {
+    const M = { ...M1, CCList: [{ Name: '', Address: 'ro.bin@example.com' }, { Name: 'Lee', Address: 'lee@example.net' }] };
+    const s = build({ GET_MESSAGE: async () => ({ message: full(M, '<p>hi</p>') }), GET_ADDRESSES: async () => ADDR_A });
+    await s.openPreview({ ...M });
+    await flush();
+    s.replyAll();
+    expect(cc(s)).toEqual(['ro.bin@example.com', 'lee@example.net']);
   });
 
   it('a preview closed while the addresses load leaves the buttons as they are, without an error', async () => {

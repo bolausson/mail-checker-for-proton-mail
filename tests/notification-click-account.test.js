@@ -124,6 +124,8 @@ function startWorker(world, { premium = true, slowUrlMap = false } = {}) {
   const ProtonAccounts = {
     initFast: async () => { accounts.push(...clone(world.accounts)); },
     initSlow: async () => {},
+    // Half-finished sign-ins of an earlier background: none here.
+    endOrphanedHalfSessions: async () => {},
     hasAccounts: () => accounts.length > 0,
     hasSnapshot: () => true,
     importAccountSettings: async () => {},

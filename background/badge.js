@@ -87,7 +87,7 @@ const ProtonBadge = (() => {
       _action.setTitle({ title: _t('badgeUnreadTitle', 'Proton Mail: $1 unread', count) });
     } else {
       _action.setBadgeText({ text: '' });
-      _action.setTitle({ title: _t('badgeDefaultTitle', 'Mail Checker for Proton Mail') });
+      _action.setTitle({ title: _t('badgeDefaultTitle', 'Mail Checker for Proton Mail (unofficial)') });
     }
   }
 
